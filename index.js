@@ -20,6 +20,14 @@ const botSentIds = new Set();
 const msgCache = new Map();   // Fixes "Waiting for this message" retries
 const groupCache = new Map(); // Prevents GC sender-key desyncs
 const gcncLoops = new Map();  // Active ^gcnc loops per GC
+const retryMap = new Map();   // Retry counter store for Baileys
+const msgRetryCounterCache = {
+  get: (key) => retryMap.get(key),
+  set: (key, val) => retryMap.set(key, val),
+  del: (key) => retryMap.delete(key),
+  flushAll: () => retryMap.clear(),
+};
+
 let activeSock = null;
 let studyCutoffActive = false;
 
@@ -318,6 +326,8 @@ async function startBot() {
     version,
     auth: state,
     logger,
+    browser: ['Ubuntu', 'Chrome', '20.0.04'],
+    msgRetryCounterCache,
     syncFullHistory: false,
     markOnlineOnConnect: false,
     getMessage: async (key) => msgCache.get(key?.id) || undefined,
@@ -393,7 +403,7 @@ async function startBot() {
       try {
         // ---------- CORE ----------
         if (cmd === 'panel' || cmd === 'help') {
-          const text = panelBox('COMMAND MATRIX v2.1', [
+          const text = panelBox('COMMAND MATRIX v2.2', [
             `PREFIX : ${PREFIX}   |   CHAT : ${chatType}`,
             `----------------------------------`,
             `[ CORE ]`,
@@ -687,7 +697,7 @@ async function startBot() {
           if (!match) {
             await sendPanel(sock, jid, msg, panelBox('USAGE', [
               '^gcnc <text> <delaySec>',
-              'Example: ^gcnc test 3',
+              'Example: ^gcnc test 1',
               'Stop   : ^ungcnc',
             ]));
             continue;
@@ -702,7 +712,7 @@ async function startBot() {
 
           const mult = unit?.toLowerCase() === 'm' ? 60_000 : 1000;
           const rawMs = Math.round(parseFloat(numStr) * mult);
-          const delayMs = Math.max(3000, Math.min(300_000, rawMs));
+          const delayMs = Math.max(500, Math.min(300_000, rawMs));
 
           stopGcncLoop(jid);
           const templates = buildGcncTemplates(baseName);
@@ -711,7 +721,7 @@ async function startBot() {
 
           await sendPanel(sock, jid, msg, panelBox('GCNC LOOP ARMED', [
             `BASE   : ${baseName}`,
-            `DELAY  : ${(delayMs / 1000).toFixed(1)}s${rawMs < 3000 ? ' (clamped 3s)' : ''}`,
+            `DELAY  : ${(delayMs / 1000).toFixed(1)}s`,
             `TEMPL  : 3 FORB1D KING`,
             `STOP   : ^ungcnc`,
           ]));
