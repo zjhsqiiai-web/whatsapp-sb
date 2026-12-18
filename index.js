@@ -13,7 +13,8 @@ const PREFIX = '^';
 const BRAND = 'FORB1D // SYSTEM PANEL';
 const PHONE_NUMBER = (process.env.PHONE_NUMBER || '').replace(/\D/g, '');
 const DB_URL = process.env.DATABASE_URL || '';
-const GRANTED_COOLDOWN_MS = 2500;
+const GRANTED_COOLDOWN_MS = 2000;
+const CS_STACK_LINES = 6;
 
 const logger = pino({ level: 'silent' });
 const startTime = Date.now();
@@ -199,6 +200,28 @@ function buildGcncTemplates(baseName) {
     `👑 ＦＯＲＢ１Ｄ ＫＩ𝗡Ｇ ꧅ ${baseName} ꧅ 𒐫𒐫𒐫`,
     `☠️ 𝐅𝐎𝐑𝐁𝟏𝐃 𝐊𝐈𝐍𝐆 ╳ ${baseName} ╳ 𒈙𒈙𒈙`,
   ].map((s) => s.slice(0, 100));
+}
+
+function formatStackedCs(textMsg, emoji, lines = CS_STACK_LINES) {
+  const row = `${textMsg} - ${emoji}`;
+  return Array.from({ length: lines }, () => row).join('\n');
+}
+
+function parseTextAndDelay(args, defaultMs, minMs, maxMs = 300_000) {
+  let text = args.trim();
+  let delayMs = defaultMs;
+
+  const match = args.match(/^([\s\S]*?)\s+(\d+(?:\.\d+)?)(ms|s|m)?$/i);
+  if (match) {
+    const [, rawText, numStr, unit] = match;
+    const u = (unit || 's').toLowerCase();
+    const mult = u === 'm' ? 60_000 : u === 'ms' ? 1 : 1000;
+    const rawMs = Math.round(parseFloat(numStr) * mult);
+    delayMs = Math.max(minMs, Math.min(maxMs, rawMs));
+    text = rawText.trim();
+  }
+
+  return { text, delayMs };
 }
 
 function stopGcncLoop(jid) {
@@ -613,7 +636,7 @@ async function startBot() {
       if (connection === 'open') {
         reconnectAttempts = 0;
         isStarting = false;
-        console.log(`${BRAND} v3.1 online (Postgres + Grants + Real-User Engine).`);
+        console.log(`${BRAND} v3.2 online (Postgres + Grants + Real-User Engine).`);
       }
 
       if (connection === 'close') {
@@ -761,7 +784,7 @@ async function startBot() {
 
           // ---------- CORE ----------
           } else if (cmd === 'panel' || cmd === 'help') {
-            const text = panelBox('COMMAND MATRIX v3.1', [
+            const text = panelBox('COMMAND MATRIX v3.2', [
               `PREFIX : ${PREFIX} | CHAT : ${chatType} | ROLE : ${roleLabel}`,
               `----------------------------------------`,
               `[ CORE ]`,
@@ -776,8 +799,8 @@ async function startBot() {
               `^mock    ^react`,
               ``,
               `[ LOOPS // DM + GC ]`,
-              `^cs <msg> <sec>    |  ^uncs`,
-              `^gcnc <txt> <sec>  |  ^ungcnc`,
+              `^cs <msg> [sec]    |  ^uncs`,
+              `^gcnc <txt> [sec]  |  ^ungcnc`,
               `^stopall           |  halt chat loops`,
               ``,
               `[ GROUP OPS ]`,
@@ -981,27 +1004,19 @@ async function startBot() {
             ]), [], { readKey });
 
           } else if (cmd === 'cs') {
-            const match = args.match(/^([\s\S]*)\s+(\d+(?:\.\d+)?)(s|m)?$/i);
-            if (!match) {
+            const parsed = parseTextAndDelay(args, 1000, 200);
+            const textMsg = parsed.text.slice(0, 120);
+            const delayMs = parsed.delayMs;
+
+            if (!textMsg) {
               await sendPanel(sock, jid, msg, panelBox('USAGE', [
-                '^cs <text> <delaySec>',
-                'Example: ^cs FORB1D ON TOP 2',
+                '^cs <text> [delay]',
+                'Example: ^cs hello test',
+                'Fast   : ^cs hello test 0.5',
                 'Stop   : ^uncs',
               ]), [], { readKey });
               continue;
             }
-
-            const [, rawText, numStr, unit] = match;
-            const textMsg = rawText.trim().slice(0, 120);
-            if (!textMsg) {
-              await sendPanel(sock, jid, msg, panelBox('CS ERROR', ['Text message cannot be empty.']), [], { readKey });
-              continue;
-            }
-
-            const mult = unit?.toLowerCase() === 'm' ? 60_000 : 1000;
-            const rawMs = Math.round(parseFloat(numStr) * mult);
-            const minFloor = isOwner ? 1000 : 2000;
-            const delayMs = Math.max(minFloor, Math.min(300_000, rawMs));
 
             stopCsLoop(jid);
             let emojiDeck = shuffleArray(CS_EMOJIS);
@@ -1010,8 +1025,8 @@ async function startBot() {
 
             await sendPanel(sock, jid, msg, panelBox('CS LOOP ARMED', [
               `MSG    : ${textMsg.slice(0, 32)}`,
-              `DELAY  : ${(delayMs / 1000).toFixed(1)}s`,
-              `STYLE  : ${emojiDeck.length} UNIQUE EMOJIS`,
+              `DELAY  : ${(delayMs / 1000).toFixed(2)}s`,
+              `STACK  : ${CS_STACK_LINES}x LINES // SAME EMOJI/MSG`,
               `BY     : ${roleLabel}`,
               `STOP   : ^uncs`,
             ]), [], { readKey });
@@ -1033,7 +1048,7 @@ async function startBot() {
                 state.idx = 0;
               }
               const emoji = emojiDeck[state.idx++];
-              const formatted = `${textMsg} - ${emoji}`;
+              const formatted = formatStackedCs(textMsg, emoji, CS_STACK_LINES);
 
               try {
                 const sent = await liveSock.sendMessage(jid, { text: formatted });
@@ -1070,31 +1085,22 @@ async function startBot() {
 
           } else if (cmd === 'gcnc') {
             if (!isGroup) {
-              await sendPanel(sock, jid, msg, panelBox('GROUP ONLY', ['Run ^gcnc <text> <delaySec> inside a GC.']), [], { readKey });
+              await sendPanel(sock, jid, msg, panelBox('GROUP ONLY', ['Run ^gcnc <text> [delay] inside a GC.']), [], { readKey });
               continue;
             }
 
-            const match = args.match(/^(.*)\s+(\d+(?:\.\d+)?)(s|m)?$/i);
-            if (!match) {
+            const parsed = parseTextAndDelay(args, 1000, 500);
+            const baseName = parsed.text.slice(0, 40);
+            const delayMs = parsed.delayMs;
+
+            if (!baseName) {
               await sendPanel(sock, jid, msg, panelBox('USAGE', [
-                '^gcnc <text> <delaySec>',
+                '^gcnc <text> [delay]',
                 'Example: ^gcnc test 1',
                 'Stop   : ^ungcnc',
               ]), [], { readKey });
               continue;
             }
-
-            const [, rawText, numStr, unit] = match;
-            const baseName = rawText.trim().slice(0, 40);
-            if (!baseName) {
-              await sendPanel(sock, jid, msg, panelBox('GCNC ERROR', ['Base text cannot be empty.']), [], { readKey });
-              continue;
-            }
-
-            const mult = unit?.toLowerCase() === 'm' ? 60_000 : 1000;
-            const rawMs = Math.round(parseFloat(numStr) * mult);
-            const minFloor = isOwner ? 500 : 2000;
-            const delayMs = Math.max(minFloor, Math.min(300_000, rawMs));
 
             stopGcncLoop(jid);
             const templates = buildGcncTemplates(baseName);
@@ -1103,7 +1109,8 @@ async function startBot() {
 
             await sendPanel(sock, jid, msg, panelBox('GCNC LOOP ARMED', [
               `BASE   : ${baseName}`,
-              `DELAY  : ${(delayMs / 1000).toFixed(1)}s`,
+              `DELAY  : ${(delayMs / 1000).toFixed(2)}s`,
+              `TEMPL  : 3 FORB1D KING`,
               `BY     : ${roleLabel}`,
               `STOP   : ^ungcnc`,
             ]), [], { readKey });
