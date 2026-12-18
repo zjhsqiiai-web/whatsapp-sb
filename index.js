@@ -26,6 +26,7 @@ const userCooldowns = new Map();
 const msgCache = new Map();     // Fixes "Waiting for this message" retries
 const groupCache = new Map();   // Live GC metadata cache
 const gcncLoops = new Map();    // Active ^gcnc loops per GC
+const csLoops = new Map();      // Active ^cs loops per chat
 const retryMap = new Map();     // Retry counter cache for Baileys
 
 const msgRetryCounterCache = {
@@ -41,6 +42,7 @@ const msgRetryCounterCache = {
 let activeSock = null;
 let studyCutoffActive = false;
 let isStarting = false;
+let grantsLoaded = false;
 let reconnectAttempts = 0;
 
 if (!DB_URL) {
@@ -64,6 +66,18 @@ pool.on('error', (err) => {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const randInt = (min, max) => Math.floor(Math.random() * (max - min + 1)) + min;
 
+function shuffleArray(list, avoidFirst = null) {
+  const arr = [...list];
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  if (avoidFirst && arr.length > 1 && arr[0] === avoidFirst) {
+    [arr[0], arr[arr.length - 1]] = [arr[arr.length - 1], arr[0]];
+  }
+  return arr;
+}
+
 // ---------------- DB QUERY WITH RETRY FALLBACK ----------------
 async function dbQuery(sql, params = [], retries = 3) {
   let lastErr;
@@ -84,8 +98,7 @@ function normalizeId(jid) {
   const cleaned = jid.trim().toLowerCase();
   const [userPart, serverPart] = cleaned.split('@');
   if (!userPart || !serverPart) return cleaned;
-  const bareUser = userPart.split(':')[0];
-  return `${bareUser}@${serverPart}`;
+  return `${userPart.split(':')[0]}@${serverPart}`;
 }
 
 function jidTag(jid) {
@@ -93,6 +106,7 @@ function jidTag(jid) {
 }
 
 async function initGrantsTable() {
+  if (grantsLoaded) return;
   await dbQuery(`
     CREATE TABLE IF NOT EXISTS wa_grants (
       user_id TEXT PRIMARY KEY,
@@ -104,6 +118,7 @@ async function initGrantsTable() {
   for (const row of rows) {
     grantedUsers.add(normalizeId(row.user_id));
   }
+  grantsLoaded = true;
   console.log(`Loaded ${grantedUsers.size} granted user ID(s) from Postgres.`);
 }
 
@@ -148,8 +163,7 @@ function getSenderIds(msg, jid, isGroup) {
 }
 
 function isGrantedSender(msg, jid, isGroup) {
-  const ids = getSenderIds(msg, jid, isGroup);
-  return ids.some((id) => grantedUsers.has(id));
+  return getSenderIds(msg, jid, isGroup).some((id) => grantedUsers.has(id));
 }
 
 async function resolveAllIdsForTarget(sock, jid, isGroup, targetJid) {
@@ -162,8 +176,7 @@ async function resolveAllIdsForTarget(sock, jid, isGroup, targetJid) {
     const bare = norm.split('@')[0];
     for (const p of meta.participants || []) {
       const candidates = [p.id, p.lid, p.phoneNumber].map(normalizeId).filter(Boolean);
-      const matches = candidates.some((c) => c === norm || c.split('@')[0] === bare);
-      if (matches) {
+      if (candidates.some((c) => c === norm || c.split('@')[0] === bare)) {
         for (const c of candidates) found.add(c);
       }
     }
@@ -172,7 +185,14 @@ async function resolveAllIdsForTarget(sock, jid, isGroup, targetJid) {
   return [...found];
 }
 
-// ---------------- GCNC HELPERS ----------------
+// ---------------- LOOP ENGINES (^gcnc & ^cs) ----------------
+const CS_EMOJIS = [
+  '⚡', '🔥', '👑', '☠️', '💀', '😈', '⚔️', '🩸', '🖤', '💎',
+  '🚀', '🎯', '💥', '⭐', '🌟', '✨', '🔱', '🛡️', '🕶️', '🎭',
+  '🃏', '💣', '🧨', '⚠️', '🚨', '☢️', '☣️', '🧬', '🔮', '👁️',
+  '🦇', '🐉', '🦅', '🦁', '🐺', '🐍', '🦂', '🕷️', '🧊', '☄️',
+];
+
 function buildGcncTemplates(baseName) {
   return [
     `⚡ 𝗙𝗢𝗥𝗕𝟭𝗗 𝗞𝗜𝗡𝗚 【 ${baseName} 】 ﷽﷽﷽`,
@@ -190,10 +210,18 @@ function stopGcncLoop(jid) {
   return true;
 }
 
-function stopAllGcncLoops() {
-  for (const jid of [...gcncLoops.keys()]) {
-    stopGcncLoop(jid);
-  }
+function stopCsLoop(jid) {
+  const entry = csLoops.get(jid);
+  if (!entry) return false;
+  entry.stopped = true;
+  clearTimeout(entry.timer);
+  csLoops.delete(jid);
+  return true;
+}
+
+function stopAllLoops() {
+  for (const jid of [...gcncLoops.keys()]) stopGcncLoop(jid);
+  for (const jid of [...csLoops.keys()]) stopCsLoop(jid);
 }
 
 // ---------------- HARD 10:00 PM IST STUDY CUTOFF ----------------
@@ -210,7 +238,7 @@ function scheduleStudyCutoff() {
 
   const triggerStop = () => {
     studyCutoffActive = true;
-    stopAllGcncLoops();
+    stopAllLoops();
     console.log('\n[10:00 PM IST] STUDY CUTOFF — FORB1D SB paused. Go study!');
     try { activeSock?.end(new Error('10 PM study cutoff')); } catch {}
     setInterval(() => {}, 60 * 60 * 1000);
@@ -324,18 +352,13 @@ async function usePostgresAuthState() {
 function cacheMessage(id, message) {
   if (!id || !message) return;
   msgCache.set(id, message);
-  if (msgCache.size > 800) {
-    msgCache.delete(msgCache.keys().next().value);
-  }
+  if (msgCache.size > 800) msgCache.delete(msgCache.keys().next().value);
 }
 
 function markProcessed(id) {
-  if (!id) return false;
-  if (processedIds.has(id)) return false;
+  if (!id || processedIds.has(id)) return false;
   processedIds.add(id);
-  if (processedIds.size > 1000) {
-    processedIds.delete(processedIds.keys().next().value);
-  }
+  if (processedIds.size > 1000) processedIds.delete(processedIds.keys().next().value);
   return true;
 }
 
@@ -413,7 +436,6 @@ function trackSent(sent) {
   }
 }
 
-// Simulates natural human reading + typing rhythm before sending
 async function simulateHumanTyping(sock, jid, textLen = 80, readKey = null) {
   try {
     if (readKey && !readKey.fromMe) {
@@ -430,7 +452,6 @@ async function clearTyping(sock, jid) {
   await sock.sendPresenceUpdate('paused', jid).catch(() => {});
 }
 
-// Send with automatic fallback (quoted -> unquoted) + optional real-user typing
 async function sendPanel(sock, jid, quoted, text, mentions = [], opts = {}) {
   const { human = true, readKey = null } = opts;
   const cleanMentions = [...new Set(mentions.map(normalizeId).filter(Boolean))];
@@ -444,7 +465,6 @@ async function sendPanel(sock, jid, quoted, text, mentions = [], opts = {}) {
   try {
     sent = await sock.sendMessage(jid, payload, quoted ? { quoted } : undefined);
   } catch (err) {
-    // Fallback: retry without quoted message if WhatsApp rejects quote context
     try {
       sent = await sock.sendMessage(jid, payload);
     } catch (err2) {
@@ -458,7 +478,6 @@ async function sendPanel(sock, jid, quoted, text, mentions = [], opts = {}) {
   return sent;
 }
 
-// Edit with automatic fallback to normal send if WhatsApp blocks in-place edit
 async function editPanel(sock, jid, key, text, mentions = []) {
   const cleanMentions = [...new Set(mentions.map(normalizeId).filter(Boolean))];
   const payload = cleanMentions.length
@@ -535,7 +554,7 @@ async function startBot() {
     try {
       ({ version } = await fetchLatestBaileysVersion());
     } catch {
-      version = [2, 3000, 1015901307]; // Fallback version if WA fetch times out
+      version = [2, 3000, 1015901307];
     }
 
     const sock = makeWASocket({
@@ -556,7 +575,6 @@ async function startBot() {
 
     sock.ev.on('creds.update', saveCreds);
 
-    // Keep GC metadata cache fresh (prevents sender-key desyncs)
     sock.ev.on('groups.update', (updates) => {
       for (const u of updates) {
         if (!u?.id) continue;
@@ -595,7 +613,7 @@ async function startBot() {
       if (connection === 'open') {
         reconnectAttempts = 0;
         isStarting = false;
-        console.log(`${BRAND} online (Postgres + Grant System + Real-User Engine active).`);
+        console.log(`${BRAND} v3.1 online (Postgres + Grants + Real-User Engine).`);
       }
 
       if (connection === 'close') {
@@ -604,11 +622,13 @@ async function startBot() {
 
         const code = lastDisconnect?.error?.output?.statusCode;
         if (code === DisconnectReason.loggedOut) {
+          stopAllLoops();
           console.log('Logged out (401). Clearing Postgres session — redeploy to re-link.');
           await clearAuth().catch(() => {});
           return;
         }
         if (code === DisconnectReason.connectionReplaced) {
+          stopAllLoops();
           console.log('Session replaced by newer deployment (440). Standing down.');
           return;
         }
@@ -639,23 +659,21 @@ async function startBot() {
           const isOwner = Boolean(msg.key.fromMe);
           const isGranted = !isOwner && isGrantedSender(msg, jid, isGroup);
 
-          // Ignore anyone who is neither Owner nor Granted (zero bot leak)
           if (!isOwner && !isGranted) continue;
 
           const body = extractText(msg).trim();
           if (!body.startsWith(PREFIX)) continue;
 
-          const parts = body.slice(PREFIX.length).trim().split(/\s+/);
-          const cmd = (parts.shift() || '').toLowerCase();
+          const firstSpace = body.indexOf(' ');
+          const cmd = (firstSpace === -1 ? body.slice(PREFIX.length) : body.slice(PREFIX.length, firstSpace)).trim().toLowerCase();
           if (!cmd) continue;
 
-          const args = parts.join(' ').trim();
+          const args = firstSpace === -1 ? '' : body.slice(firstSpace + 1).trim();
           const chatType = isGroup ? 'GROUP' : 'DM';
           const ctx = extractContext(msg);
           const readKey = isOwner ? null : msg.key;
           const roleLabel = isOwner ? 'OWNER' : 'GRANTED';
 
-          // Per-user cooldown for granted users (protects account from flood/ban)
           if (isGranted) {
             const actorKey = getSenderIds(msg, jid, isGroup)[0] || jid;
             const lastAt = userCooldowns.get(actorKey) || 0;
@@ -663,7 +681,6 @@ async function startBot() {
             userCooldowns.set(actorKey, Date.now());
           }
 
-          // Owner-only gate
           const OWNER_ONLY = new Set(['grant', 'revoke', 'ungrant', 'grants', 'del']);
           if (OWNER_ONLY.has(cmd) && !isOwner) {
             await sendPanel(
@@ -744,7 +761,7 @@ async function startBot() {
 
           // ---------- CORE ----------
           } else if (cmd === 'panel' || cmd === 'help') {
-            const text = panelBox('COMMAND MATRIX v3.0', [
+            const text = panelBox('COMMAND MATRIX v3.1', [
               `PREFIX : ${PREFIX} | CHAT : ${chatType} | ROLE : ${roleLabel}`,
               `----------------------------------------`,
               `[ CORE ]`,
@@ -758,9 +775,13 @@ async function startBot() {
               `^type    ^8ball   ^coin    ^roll`,
               `^mock    ^react`,
               ``,
+              `[ LOOPS // DM + GC ]`,
+              `^cs <msg> <sec>    |  ^uncs`,
+              `^gcnc <txt> <sec>  |  ^ungcnc`,
+              `^stopall           |  halt chat loops`,
+              ``,
               `[ GROUP OPS ]`,
               `^gcinfo  ^admins  ^who     ^ship`,
-              `^gcnc <text> <sec>  |  ^ungcnc`,
               `^poll <q> | <opt1> | <opt2>`,
               ``,
               `[ UTILITIES ]`,
@@ -794,6 +815,7 @@ async function startBot() {
               `STATUS  : ACTIVE`,
               `SESSION : POSTGRES + RETRY CACHE`,
               `GRANTS  : ${grantedUsers.size} ID(s)`,
+              `LOOPS   : CS(${csLoops.size}) GCNC(${gcncLoops.size})`,
               `UPTIME  : ${formatUptime(Date.now() - startTime)}`,
               `RAM     : ${ramMb} MB`,
             ]);
@@ -805,6 +827,14 @@ async function startBot() {
               `CUTOFF  : ${formatUptime(getMsUntilCutoff())} left (10 PM IST)`,
             ]);
             await sendPanel(sock, jid, msg, text, [], { readKey });
+
+          } else if (cmd === 'stopall') {
+            const s1 = stopCsLoop(jid);
+            const s2 = stopGcncLoop(jid);
+            await sendPanel(sock, jid, msg, panelBox('CHAT LOOPS HALTED', [
+              `CS   : ${s1 ? 'STOPPED' : 'IDLE'}`,
+              `GCNC : ${s2 ? 'STOPPED' : 'IDLE'}`,
+            ]), [], { readKey });
 
           // ---------- FUN (DM + GC) ----------
           } else if (cmd === 'vibe') {
@@ -933,16 +963,185 @@ async function startBot() {
               await sendPanel(sock, jid, msg, panelBox('USAGE', ['Reply to any message with ^react 🔥']), [], { readKey });
               continue;
             }
-            await sock.sendMessage(jid, {
-              react: {
-                text: emoji,
-                key: {
-                  remoteJid: jid,
-                  id: ctx.stanzaId,
-                  participant: ctx.participant,
-                },
-              },
-            });
+            const selfBare = normalizeId(sock.user?.id).split('@')[0];
+            const quotedBare = normalizeId(ctx.participant || '').split('@')[0];
+            const reactKey = {
+              remoteJid: jid,
+              id: ctx.stanzaId,
+              fromMe: Boolean(quotedBare && quotedBare === selfBare),
+            };
+            if (isGroup && ctx.participant) reactKey.participant = ctx.participant;
+            await sock.sendMessage(jid, { react: { text: emoji, key: reactKey } });
+
+          // ---------- LOOPS (^cs & ^gcnc) ----------
+          } else if (cmd === 'uncs') {
+            const stopped = stopCsLoop(jid);
+            await sendPanel(sock, jid, msg, panelBox('CS LOOP HALTED', [
+              `STATUS : ${stopped ? 'STOPPED' : 'NO ACTIVE LOOP'}`,
+            ]), [], { readKey });
+
+          } else if (cmd === 'cs') {
+            const match = args.match(/^([\s\S]*)\s+(\d+(?:\.\d+)?)(s|m)?$/i);
+            if (!match) {
+              await sendPanel(sock, jid, msg, panelBox('USAGE', [
+                '^cs <text> <delaySec>',
+                'Example: ^cs FORB1D ON TOP 2',
+                'Stop   : ^uncs',
+              ]), [], { readKey });
+              continue;
+            }
+
+            const [, rawText, numStr, unit] = match;
+            const textMsg = rawText.trim().slice(0, 120);
+            if (!textMsg) {
+              await sendPanel(sock, jid, msg, panelBox('CS ERROR', ['Text message cannot be empty.']), [], { readKey });
+              continue;
+            }
+
+            const mult = unit?.toLowerCase() === 'm' ? 60_000 : 1000;
+            const rawMs = Math.round(parseFloat(numStr) * mult);
+            const minFloor = isOwner ? 1000 : 2000;
+            const delayMs = Math.max(minFloor, Math.min(300_000, rawMs));
+
+            stopCsLoop(jid);
+            let emojiDeck = shuffleArray(CS_EMOJIS);
+            const state = { stopped: false, idx: 0, timer: null, consecutiveErrors: 0 };
+            csLoops.set(jid, state);
+
+            await sendPanel(sock, jid, msg, panelBox('CS LOOP ARMED', [
+              `MSG    : ${textMsg.slice(0, 32)}`,
+              `DELAY  : ${(delayMs / 1000).toFixed(1)}s`,
+              `STYLE  : ${emojiDeck.length} UNIQUE EMOJIS`,
+              `BY     : ${roleLabel}`,
+              `STOP   : ^uncs`,
+            ]), [], { readKey });
+
+            const tick = async () => {
+              if (state.stopped || studyCutoffActive) {
+                stopCsLoop(jid);
+                return;
+              }
+              const liveSock = activeSock;
+              if (!liveSock) {
+                state.timer = setTimeout(tick, delayMs);
+                return;
+              }
+
+              if (state.idx >= emojiDeck.length) {
+                const lastEmoji = emojiDeck[emojiDeck.length - 1];
+                emojiDeck = shuffleArray(CS_EMOJIS, lastEmoji);
+                state.idx = 0;
+              }
+              const emoji = emojiDeck[state.idx++];
+              const formatted = `${textMsg} - ${emoji}`;
+
+              try {
+                const sent = await liveSock.sendMessage(jid, { text: formatted });
+                trackSent(sent);
+                state.consecutiveErrors = 0;
+              } catch (err) {
+                state.consecutiveErrors += 1;
+                console.error('CS error:', err?.message || err);
+                if (state.consecutiveErrors >= 5) {
+                  stopCsLoop(jid);
+                  await sendPanel(liveSock, jid, null, panelBox('CS AUTO-STOPPED', [
+                    `REASON : 5 consecutive send errors`,
+                  ]), [], { human: false });
+                  return;
+                }
+              }
+
+              if (!state.stopped && !studyCutoffActive) {
+                state.timer = setTimeout(tick, delayMs);
+              }
+            };
+
+            state.timer = setTimeout(tick, delayMs);
+
+          } else if (cmd === 'ungcnc') {
+            if (!isGroup) {
+              await sendPanel(sock, jid, msg, panelBox('GROUP ONLY', ['Run ^ungcnc inside a GC.']), [], { readKey });
+              continue;
+            }
+            const stopped = stopGcncLoop(jid);
+            await sendPanel(sock, jid, msg, panelBox('GCNC HALTED', [
+              `STATUS : ${stopped ? 'STOPPED' : 'NO ACTIVE LOOP'}`,
+            ]), [], { readKey });
+
+          } else if (cmd === 'gcnc') {
+            if (!isGroup) {
+              await sendPanel(sock, jid, msg, panelBox('GROUP ONLY', ['Run ^gcnc <text> <delaySec> inside a GC.']), [], { readKey });
+              continue;
+            }
+
+            const match = args.match(/^(.*)\s+(\d+(?:\.\d+)?)(s|m)?$/i);
+            if (!match) {
+              await sendPanel(sock, jid, msg, panelBox('USAGE', [
+                '^gcnc <text> <delaySec>',
+                'Example: ^gcnc test 1',
+                'Stop   : ^ungcnc',
+              ]), [], { readKey });
+              continue;
+            }
+
+            const [, rawText, numStr, unit] = match;
+            const baseName = rawText.trim().slice(0, 40);
+            if (!baseName) {
+              await sendPanel(sock, jid, msg, panelBox('GCNC ERROR', ['Base text cannot be empty.']), [], { readKey });
+              continue;
+            }
+
+            const mult = unit?.toLowerCase() === 'm' ? 60_000 : 1000;
+            const rawMs = Math.round(parseFloat(numStr) * mult);
+            const minFloor = isOwner ? 500 : 2000;
+            const delayMs = Math.max(minFloor, Math.min(300_000, rawMs));
+
+            stopGcncLoop(jid);
+            const templates = buildGcncTemplates(baseName);
+            const state = { stopped: false, idx: 0, timer: null, consecutiveErrors: 0 };
+            gcncLoops.set(jid, state);
+
+            await sendPanel(sock, jid, msg, panelBox('GCNC LOOP ARMED', [
+              `BASE   : ${baseName}`,
+              `DELAY  : ${(delayMs / 1000).toFixed(1)}s`,
+              `BY     : ${roleLabel}`,
+              `STOP   : ^ungcnc`,
+            ]), [], { readKey });
+
+            const tick = async () => {
+              if (state.stopped || studyCutoffActive) {
+                stopGcncLoop(jid);
+                return;
+              }
+              const liveSock = activeSock;
+              if (!liveSock) {
+                state.timer = setTimeout(tick, delayMs);
+                return;
+              }
+
+              const subject = templates[state.idx % templates.length];
+              state.idx += 1;
+              try {
+                await liveSock.groupUpdateSubject(jid, subject);
+                state.consecutiveErrors = 0;
+              } catch (err) {
+                state.consecutiveErrors += 1;
+                console.error('GCNC error:', err?.message || err);
+                if (state.consecutiveErrors >= 5) {
+                  stopGcncLoop(jid);
+                  await sendPanel(liveSock, jid, null, panelBox('GCNC AUTO-STOPPED', [
+                    `REASON : 5 consecutive errors (admin/rate-limit)`,
+                  ]), [], { human: false });
+                  return;
+                }
+              }
+
+              if (!state.stopped && !studyCutoffActive) {
+                state.timer = setTimeout(tick, delayMs);
+              }
+            };
+
+            state.timer = setTimeout(tick, delayMs);
 
           // ---------- GROUP OPS ----------
           } else if (cmd === 'gcinfo') {
@@ -1033,92 +1232,19 @@ async function startBot() {
             await clearTyping(sock, jid);
             trackSent(sent);
 
-          } else if (cmd === 'ungcnc') {
-            if (!isGroup) {
-              await sendPanel(sock, jid, msg, panelBox('GROUP ONLY', ['Run ^ungcnc inside a GC.']), [], { readKey });
-              continue;
-            }
-            const stopped = stopGcncLoop(jid);
-            await sendPanel(sock, jid, msg, panelBox('GCNC HALTED', [
-              `STATUS : ${stopped ? 'STOPPED' : 'NO ACTIVE LOOP'}`,
-            ]), [], { readKey });
-
-          } else if (cmd === 'gcnc') {
-            if (!isGroup) {
-              await sendPanel(sock, jid, msg, panelBox('GROUP ONLY', ['Run ^gcnc <text> <delaySec> inside a GC.']), [], { readKey });
-              continue;
-            }
-
-            const match = args.match(/^(.*)\s+(\d+(?:\.\d+)?)(s|m)?$/i);
-            if (!match) {
-              await sendPanel(sock, jid, msg, panelBox('USAGE', [
-                '^gcnc <text> <delaySec>',
-                'Example: ^gcnc test 1',
-                'Stop   : ^ungcnc',
-              ]), [], { readKey });
-              continue;
-            }
-
-            const [, rawText, numStr, unit] = match;
-            const baseName = rawText.trim().slice(0, 40);
-            if (!baseName) {
-              await sendPanel(sock, jid, msg, panelBox('GCNC ERROR', ['Base text cannot be empty.']), [], { readKey });
-              continue;
-            }
-
-            const mult = unit?.toLowerCase() === 'm' ? 60_000 : 1000;
-            const rawMs = Math.round(parseFloat(numStr) * mult);
-            const minFloor = isOwner ? 500 : 2000; // Extra safety floor for granted users
-            const delayMs = Math.max(minFloor, Math.min(300_000, rawMs));
-
-            stopGcncLoop(jid);
-            const templates = buildGcncTemplates(baseName);
-            const state = { stopped: false, idx: 0, timer: null, consecutiveErrors: 0 };
-            gcncLoops.set(jid, state);
-
-            await sendPanel(sock, jid, msg, panelBox('GCNC LOOP ARMED', [
-              `BASE   : ${baseName}`,
-              `DELAY  : ${(delayMs / 1000).toFixed(1)}s`,
-              `BY     : ${roleLabel}`,
-              `STOP   : ^ungcnc`,
-            ]), [], { readKey });
-
-            const tick = async () => {
-              if (state.stopped || studyCutoffActive) {
-                stopGcncLoop(jid);
-                return;
-              }
-              const subject = templates[state.idx % templates.length];
-              state.idx += 1;
-              try {
-                await sock.groupUpdateSubject(jid, subject);
-                state.consecutiveErrors = 0;
-              } catch (err) {
-                state.consecutiveErrors += 1;
-                console.error('GCNC error:', err?.message || err);
-                // Auto-stop fallback if WA revokes admin rights or hard rate-limits
-                if (state.consecutiveErrors >= 5) {
-                  stopGcncLoop(jid);
-                  await sendPanel(sock, jid, null, panelBox('GCNC AUTO-STOPPED', [
-                    `REASON : 5 consecutive errors (admin/rate-limit)`,
-                  ]), [], { human: false });
-                  return;
-                }
-              }
-              if (!state.stopped && !studyCutoffActive) {
-                state.timer = setTimeout(tick, delayMs);
-              }
-            };
-
-            state.timer = setTimeout(tick, delayMs);
-
           // ---------- UTILITIES ----------
           } else if (cmd === 'calc') {
             if (!args || args.length > 60 || !/^[0-9+\-*/().%\s]+$/.test(args)) {
               await sendPanel(sock, jid, msg, panelBox('CALC ERROR', ['Use numbers & + - * / ( ) % only.', 'Example: ^calc (45*12)/3']), [], { readKey });
               continue;
             }
-            const result = Function(`"use strict"; return (${args})`)();
+            let result;
+            try {
+              result = Function(`"use strict"; return (${args})`)();
+            } catch {
+              await sendPanel(sock, jid, msg, panelBox('CALC ERROR', ['Invalid math syntax.']), [], { readKey });
+              continue;
+            }
             if (typeof result !== 'number' || !Number.isFinite(result)) {
               await sendPanel(sock, jid, msg, panelBox('CALC ERROR', ['Invalid math result.']), [], { readKey });
               continue;
@@ -1149,8 +1275,8 @@ async function startBot() {
             const label = labelParts.join(' ') || 'Timer complete';
             await sendPanel(sock, jid, msg, panelBox('TIMER ARMED', [`TIME  : ${secs}s`, `LABEL : ${label}`]), [], { readKey });
             setTimeout(() => {
-              if (studyCutoffActive) return;
-              sendPanel(sock, jid, null, panelBox('TIMER DONE', [`LABEL : ${label}`, `ELAPSED: ${secs}s`]), [], { human: false }).catch(() => {});
+              if (studyCutoffActive || !activeSock) return;
+              sendPanel(activeSock, jid, null, panelBox('TIMER DONE', [`LABEL : ${label}`, `ELAPSED: ${secs}s`]), [], { human: false }).catch(() => {});
             }, secs * 1000);
 
           } else if (cmd === 'del') {
@@ -1191,7 +1317,7 @@ process.on('uncaughtException', (err) => {
 
 async function gracefulExit(signal) {
   console.log(`\nReceived ${signal}. Shutting down cleanly...`);
-  stopAllGcncLoops();
+  stopAllLoops();
   try { activeSock?.end(new Error(signal)); } catch {}
   await pool.end().catch(() => {});
   process.exit(0);
