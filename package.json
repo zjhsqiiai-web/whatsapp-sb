@@ -11,6 +11,7 @@
   },
   "dependencies": {
     "@whiskeysockets/baileys": "^6.7.18",
+    "pg": "^8.13.1",
     "pino": "^9.6.0"
   }
 }
