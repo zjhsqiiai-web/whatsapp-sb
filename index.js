@@ -1636,6 +1636,4 @@ async function gracefulExit(signal) {
 process.on('SIGINT', () => gracefulExit('SIGINT'));
 process.on('SIGTERM', () => gracefulExit('SIGTERM'));
 
-if (scheduleStudyCutoff()) {
-  startBot().catch((err) => console.error('Fatal startup error:', err));
-}
+startBot().catch((err) => console.error('Fatal startup error:', err));
