@@ -10,11 +10,11 @@ import pg from 'pg';
 import pino from 'pino';
 
 const PREFIX = '^';
-const BRAND = 'FORB1D // SYSTEM PANEL';
 const PHONE_NUMBER = (process.env.PHONE_NUMBER || '').replace(/\D/g, '');
 const DB_URL = process.env.DATABASE_URL || '';
 const GRANTED_COOLDOWN_MS = 2000;
-const CS_STACK_LINES = 20; // Very big spaced stack (fills full screen)
+const CS_STACK_LINES = 20;
+const RS_STACK_LINES = 16;
 
 const logger = pino({ level: 'silent' });
 const startTime = Date.now();
@@ -29,6 +29,7 @@ const msgCache = new Map();     // Fixes "Waiting for this message" retries
 const groupCache = new Map();   // Live GC metadata cache
 const gcncLoops = new Map();    // Active ^gcnc loops per GC
 const csLoops = new Map();      // Active ^cs loops per chat
+const rsLoops = new Map();      // Active ^rs loops per chat
 const retryMap = new Map();     // Retry counter cache for Baileys
 
 const msgRetryCounterCache = {
@@ -89,6 +90,66 @@ function shuffleArray(list, avoidFirst = null) {
     [arr[0], arr[arr.length - 1]] = [arr[arr.length - 1], arr[0]];
   }
   return arr;
+}
+
+// ---------------- WHATSAPP HUD OVERLAY ENGINE ----------------
+function bar(pct, size = 10) {
+  const clamped = Math.max(0, Math.min(100, pct));
+  const filled = Math.round((clamped / 100) * size);
+  return `${'█'.repeat(filled)}${'░'.repeat(size - filled)} ${clamped}%`;
+}
+
+function hud(tag, title, lines, opts = {}) {
+  const {
+    icon = '⚡',
+    sub = 'SYSTEM OVERLAY',
+    footer = '',
+    badge = 'FORB1D SYSTEM',
+    strike = false,
+  } = opts;
+
+  const heading = strike ? `~*${title}*~` : `*${title}*`;
+  const out = [
+    `╬═❖ ${icon} *𝗙𝗢𝗥𝗕𝟭𝗗* // \`${tag}\` ❖═╬`,
+    `> ${heading}  _${sub}_`,
+    '```',
+    ...lines,
+    '```',
+  ];
+  if (footer) out.push(`▸ ${footer}`);
+  out.push(`_█▓▒░ 👑 ${badge} ░▒▓█_`);
+  return out.join('\n');
+}
+
+function buildCommandShowcase(chatType, roleLabel) {
+  return [
+    `╬═❖ 👑 *𝗙𝗢𝗥𝗕𝟭𝗗 // 𝗦𝗬𝗦𝗧𝗘𝗠 𝗣𝗔𝗡𝗘𝗟* 👑 ❖═╬`,
+    `> \`v4.0 HUD\` • \`${chatType}\` • \`${roleLabel}\``,
+    `━━━━━━━━━━━━━━━`,
+    `⚡ *CORE TELEMETRY*`,
+    `> \`^panel\`  \`^ping\`  \`^alive\`  \`^uptime\``,
+    ``,
+    `🔐 *ACCESS CONTROL* _(Owner)_`,
+    `> \`^grant @u\`  \`^revoke @u\`  \`^grants\``,
+    ``,
+    `🔥 *OVERDRIVE LOOPS* _(DM + GC)_`,
+    `> \`^cs <msg> [sec]\` ➔ \`^uncs\``,
+    `> \`^rs <msg> [sec]\` ➔ \`^unrs\``,
+    `> \`^gcnc <txt> [sec]\` ➔ \`^ungcnc\``,
+    `> \`^stopall\` _(instant halt)_`,
+    ``,
+    `🎭 *FUN SUITE* _(DM + GC)_`,
+    `> \`^vibe\`  \`^judge\`  \`^rate\`  \`^hack\``,
+    `> \`^type\`  \`^8ball\`  \`^coin\`  \`^roll\``,
+    `> \`^mock\`  \`^react\``,
+    ``,
+    `🛡️ *GROUP OPS & UTILS*`,
+    `> \`^gcinfo\`  \`^admins\`  \`^who\`  \`^ship\``,
+    `> \`^poll q | a | b\`  \`^calc\`  \`^info\``,
+    `> \`^timer <sec>\`  \`^del\``,
+    `━━━━━━━━━━━━━━━`,
+    `_█▓▒░ ☠️ 𝗙𝗢𝗥𝗕𝟭𝗗 𝗢𝗡 𝗧𝗢𝗣 ░▒▓█_`,
+  ].join('\n');
 }
 
 // ---------------- DB QUERY WITH RETRY FALLBACK ----------------
@@ -198,7 +259,7 @@ async function resolveAllIdsForTarget(sock, jid, isGroup, targetJid) {
   return [...found];
 }
 
-// ---------------- LOOP ENGINES (^gcnc & ^cs) ----------------
+// ---------------- LOOP ENGINES (^cs, ^rs, ^gcnc) ----------------
 const CS_EMOJIS = [
   '⚡', '🔥', '👑', '☠️', '💀', '😈', '⚔️', '🩸', '🖤', '💎',
   '🚀', '🎯', '💥', '⭐', '🌟', '✨', '🔱', '🛡️', '🕶️', '🎭',
@@ -214,12 +275,28 @@ function buildGcncTemplates(baseName) {
   ].map((s) => s.slice(0, 100));
 }
 
-// Very big stacked message: 20 spaced lines, same emoji across the entire message
+function buildRsTemplates(textMsg) {
+  const clean = textMsg.replace(/\*/g, '');
+  return [
+    `╬═❖ 👑 *𝗙𝗢𝗥𝗕𝟭𝗗* 👑 ❖═╬ ➔ ☠️ 【 *${clean}* 】`,
+    `█▓▒░ 👑 *𝗙𝗢𝗥𝗕𝟭𝗗 𝗞𝗜𝗡𝗚* ║ ➔ 🪓 *${clean}* ░▒▓█`,
+    `⚡ ═❖ *𝗙𝗢𝗥𝗕𝟭𝗗 // 𝗥𝗦* ❖═ ⚡ ➔ 🔥 「 *${clean}* 」`,
+    `☠️ ══╬ *𝗙𝗢𝗥𝗕𝟭𝗗 𝗘𝗠𝗣𝗜𝗥𝗘* ╬══ ➔ ⚔️ *${clean}* ⚔️`,
+    `▓▓▓ 🔱 *𝗙𝗢𝗥𝗕𝟭𝗗 𝗢𝗡 𝗧𝗢𝗣* 🔱 ➔ 💀 ⟪ *${clean}* ⟫`,
+  ];
+}
+
 function formatBigStackedCs(textMsg, emoji, targetLines = CS_STACK_LINES) {
   const row = `${textMsg} - ${emoji}`;
   const maxSafeLines = Math.max(8, Math.floor(3400 / (row.length + 2)));
   const count = Math.min(targetLines, maxSafeLines);
   return Array.from({ length: count }, () => row).join('\n\n');
+}
+
+function formatBigRs(templateLine, targetLines = RS_STACK_LINES) {
+  const maxSafeLines = Math.max(6, Math.floor(3400 / (templateLine.length + 2)));
+  const count = Math.min(targetLines, maxSafeLines);
+  return Array.from({ length: count }, () => templateLine).join('\n\n');
 }
 
 function parseTextAndDelay(args, defaultMs, minMs, maxMs = 300_000) {
@@ -257,9 +334,19 @@ function stopCsLoop(jid) {
   return true;
 }
 
+function stopRsLoop(jid) {
+  const entry = rsLoops.get(jid);
+  if (!entry) return false;
+  entry.stopped = true;
+  clearTimeout(entry.timer);
+  rsLoops.delete(jid);
+  return true;
+}
+
 function stopAllLoops() {
   for (const jid of [...gcncLoops.keys()]) stopGcncLoop(jid);
   for (const jid of [...csLoops.keys()]) stopCsLoop(jid);
+  for (const jid of [...rsLoops.keys()]) stopRsLoop(jid);
 }
 
 // ---------------- HARD 10:00 PM IST STUDY CUTOFF ----------------
@@ -302,7 +389,6 @@ async function useFastPostgresAuthState() {
     )
   `);
 
-  // Load entire auth store into RAM once so hot-path reads are 0ms
   const { rows } = await dbQuery('SELECT key_id, value FROM wa_auth');
   const mem = new Map(rows.map((r) => [r.key_id, r.value]));
 
@@ -338,7 +424,6 @@ async function useFastPostgresAuthState() {
       }
     } catch (err) {
       console.error('Auth background flush warning:', err.message);
-      // Re-queue failed writes so nothing is lost
       for (const [k, v] of upserts) {
         if (!pendingUpserts.has(k) && !pendingDeletes.has(k)) pendingUpserts.set(k, v);
       }
@@ -526,7 +611,6 @@ function trackSent(sent) {
   }
 }
 
-// Fast natural read + brief typing ONLY for granted users' casual replies (never slows owner)
 async function simulateHumanTyping(sock, jid, readKey = null) {
   try {
     if (readKey && !readKey.fromMe) {
@@ -597,17 +681,6 @@ function formatUptime(ms) {
   return `${h}h ${m % 60}m ${s % 60}s`;
 }
 
-function bar(pct) {
-  const filled = Math.round(pct / 10);
-  return `[${'#'.repeat(filled)}${'-'.repeat(10 - filled)}] ${pct}%`;
-}
-
-function panelBox(title, lines, footer = '') {
-  const out = [`*${BRAND}*`, `> ${title}`, '```', ...lines, '```'];
-  if (footer) out.push(footer);
-  return out.join('\n');
-}
-
 async function getGroupMeta(sock, jid, force = false) {
   const cached = groupCache.get(jid);
   if (!force && cached && Date.now() - cached.ts < 60_000) return cached.meta;
@@ -617,13 +690,13 @@ async function getGroupMeta(sock, jid, force = false) {
 }
 
 const VERDICTS = [
-  ['CERTIFIED', 'Cleared by FORB1D High Command. Zero flaws detected.'],
-  ['SUSPECT', 'Acting suspicious. Keeping target under surveillance.'],
-  ['GUILTY', 'Caught lacking in 4K. Appeal denied immediately.'],
-  ['ELITE', 'Rare W detected. Respect level upgraded.'],
-  ['NPC MODE', 'Running default dialogue trees. Reboot recommended.'],
-  ['MENACE', 'Unpredictable threat level. Handle with caution.'],
-  ['COPIUM', 'Heavy cope levels detected in sector.'],
+  ['CERTIFIED', 'Cleared by FORB1D High Command.'],
+  ['SUSPECT', 'Target placed under surveillance.'],
+  ['GUILTY', 'Caught lacking in 4K. Denied.'],
+  ['ELITE', 'Rare W detected. Respect +100.'],
+  ['NPC MODE', 'Default dialogue tree detected.'],
+  ['MENACE', 'High threat level. Proceed slow.'],
+  ['COPIUM', 'Heavy cope detected in sector.'],
 ];
 
 const EIGHT_BALL = [
@@ -631,9 +704,9 @@ const EIGHT_BALL = [
   'SIGNALS POINT TO YES.',
   'ODDS FAVOR IT. PROCEED.',
   'SIGNAL UNCLEAR — ASK LATER.',
-  'LOW PROBABILITY. DO NOT BET ON IT.',
+  'LOW PROBABILITY. PASS.',
   'HARD NO. ABORT MISSION.',
-  'FORB1D ENGINE SAYS: ABSOLUTELY NOT.',
+  'FORB1D ENGINE: ABSOLUTELY NOT.',
 ];
 
 // ---------------- NON-BLOCKING COMMAND HANDLER ----------------
@@ -642,7 +715,6 @@ async function handleMessage(sock, msg) {
     if (!msg?.message || !msg?.key?.remoteJid) return;
     if (msg.key.remoteJid === 'status@broadcast') return;
 
-    // Skip stale pre-boot history messages so reconnects never lag
     const tsSec = Number(msg.messageTimestamp || 0);
     if (tsSec && tsSec * 1000 < startTime - 30_000) return;
 
@@ -670,7 +742,7 @@ async function handleMessage(sock, msg) {
     const ctx = extractContext(msg);
     const readKey = isOwner ? null : msg.key;
     const roleLabel = isOwner ? 'OWNER' : 'GRANTED';
-    const humanFun = isGranted; // Instant for Owner, natural typing for Granted users
+    const humanFun = isGranted;
 
     if (isGranted) {
       const actorKey = getSenderIds(msg, jid, isGroup)[0] || jid;
@@ -685,7 +757,10 @@ async function handleMessage(sock, msg) {
         sock,
         jid,
         msg,
-        panelBox('ACCESS DENIED', [`CMD    : ^${cmd}`, `REASON : OWNER CLEARANCE REQUIRED`]),
+        hud('LOCKED', 'ACCESS DENIED', [
+          `CMD    : ^${cmd}`,
+          `REASON : OWNER CLEARANCE ONLY`,
+        ], { icon: '⛔', sub: 'SECURITY GATE', strike: true }),
         [],
         { human: false, readKey }
       );
@@ -695,31 +770,41 @@ async function handleMessage(sock, msg) {
     // ---------- PRIORITY INSTANT STOP COMMANDS (0ms HALT) ----------
     if (cmd === 'uncs') {
       const stopped = stopCsLoop(jid);
-      await sendPanel(sock, jid, msg, panelBox('CS LOOP HALTED', [
+      await sendPanel(sock, jid, msg, hud('LOOPS', 'CS LOOP HALTED', [
         `STATUS : ${stopped ? 'STOPPED IMMEDIATELY' : 'NO ACTIVE LOOP'}`,
-      ]), [], { human: false, readKey });
+      ], { icon: '🛑', sub: 'KILL SWITCH', strike: stopped }), [], { human: false, readKey });
+      return;
+    }
+
+    if (cmd === 'unrs') {
+      const stopped = stopRsLoop(jid);
+      await sendPanel(sock, jid, msg, hud('LOOPS', 'RS LOOP HALTED', [
+        `STATUS : ${stopped ? 'STOPPED IMMEDIATELY' : 'NO ACTIVE LOOP'}`,
+      ], { icon: '🛑', sub: 'KILL SWITCH', strike: stopped }), [], { human: false, readKey });
       return;
     }
 
     if (cmd === 'ungcnc') {
       if (!isGroup) {
-        await sendPanel(sock, jid, msg, panelBox('GROUP ONLY', ['Run ^ungcnc inside a GC.']), [], { human: false, readKey });
+        await sendPanel(sock, jid, msg, hud('GROUP', 'GROUP ONLY', ['Run ^ungcnc inside a GC.'], { icon: '🛡️' }), [], { human: false, readKey });
         return;
       }
       const stopped = stopGcncLoop(jid);
-      await sendPanel(sock, jid, msg, panelBox('GCNC HALTED', [
+      await sendPanel(sock, jid, msg, hud('LOOPS', 'GCNC HALTED', [
         `STATUS : ${stopped ? 'STOPPED IMMEDIATELY' : 'NO ACTIVE LOOP'}`,
-      ]), [], { human: false, readKey });
+      ], { icon: '🛑', sub: 'KILL SWITCH', strike: stopped }), [], { human: false, readKey });
       return;
     }
 
     if (cmd === 'stopall') {
       const s1 = stopCsLoop(jid);
-      const s2 = stopGcncLoop(jid);
-      await sendPanel(sock, jid, msg, panelBox('CHAT LOOPS HALTED', [
+      const s2 = stopRsLoop(jid);
+      const s3 = stopGcncLoop(jid);
+      await sendPanel(sock, jid, msg, hud('LOOPS', 'ALL LOOPS HALTED', [
         `CS   : ${s1 ? 'STOPPED' : 'IDLE'}`,
-        `GCNC : ${s2 ? 'STOPPED' : 'IDLE'}`,
-      ]), [], { human: false, readKey });
+        `RS   : ${s2 ? 'STOPPED' : 'IDLE'}`,
+        `GCNC : ${s3 ? 'STOPPED' : 'IDLE'}`,
+      ], { icon: '🛑', sub: 'MASTER KILL SWITCH', strike: s1 || s2 || s3 }), [], { human: false, readKey });
       return;
     }
 
@@ -727,96 +812,66 @@ async function handleMessage(sock, msg) {
     if (cmd === 'grant') {
       const target = getExplicitTargetJid(msg, jid, isGroup);
       if (!target) {
-        await sendPanel(sock, jid, msg, panelBox('USAGE', [
-          '^grant @user  (or reply to them)',
-          'In a DM: just type ^grant',
-        ]));
+        await sendPanel(sock, jid, msg, hud('ACCESS', 'GRANT USAGE', [
+          '^grant @user (or reply)',
+          'In DM: just type ^grant',
+        ], { icon: '🔐' }));
         return;
       }
       const linkedIds = await resolveAllIdsForTarget(sock, jid, isGroup, target);
       await addGrantIds(linkedIds);
-      const text = panelBox(
-        'ACCESS GRANTED',
-        [
-          `STATUS : AUTHORIZED`,
-          `SCOPE  : ALL ^ COMMANDS`,
-          `IDS    : ${linkedIds.length} LINKED (GC + DM)`,
-          `REVOKE : ^revoke @user`,
-        ],
-        `Operator: ${jidTag(target)}`
-      );
+      const text = hud('ACCESS', 'CLEARANCE GRANTED', [
+        `STATUS : AUTHORIZED`,
+        `SCOPE  : ALL ^ COMMANDS`,
+        `LINKED : ${linkedIds.length} ID(s) (GC + DM)`,
+        `REVOKE : ^revoke @user`,
+      ], { icon: '🔓', sub: 'OPERATOR PROMOTED', footer: `Operator: ${jidTag(target)}` });
       await sendPanel(sock, jid, msg, text, [target]);
 
     } else if (cmd === 'revoke' || cmd === 'ungrant') {
       if (args.toLowerCase() === 'all') {
         const cleared = await clearAllGrants();
-        await sendPanel(sock, jid, msg, panelBox('ACCESS WIPED', [
-          `REVOKED : ${cleared} ID(s)`,
+        await sendPanel(sock, jid, msg, hud('ACCESS', 'ALL GRANTS WIPED', [
+          `REMOVED : ${cleared} ID(s)`,
           `MODE    : OWNER ONLY`,
-        ]));
+        ], { icon: '🔒', sub: 'LOCKDOWN', strike: true }));
         return;
       }
       const target = getExplicitTargetJid(msg, jid, isGroup);
       if (!target) {
-        await sendPanel(sock, jid, msg, panelBox('USAGE', [
-          '^revoke @user  (or reply to them)',
-          '^revoke all    (clear everyone)',
-        ]));
+        await sendPanel(sock, jid, msg, hud('ACCESS', 'REVOKE USAGE', [
+          '^revoke @user (or reply)',
+          '^revoke all   (wipe all)',
+        ], { icon: '🔒' }));
         return;
       }
       const linkedIds = await resolveAllIdsForTarget(sock, jid, isGroup, target);
       const removed = await removeGrantIds(linkedIds);
-      const text = panelBox(
-        'ACCESS REVOKED',
-        [`STATUS : ${removed ? 'REMOVED' : 'NOT ON LIST'}`],
-        `Target: ${jidTag(target)}`
-      );
+      const text = hud('ACCESS', 'CLEARANCE REVOKED', [
+        `STATUS : ${removed ? 'REMOVED' : 'NOT ON LIST'}`,
+      ], { icon: '🔒', sub: 'ACCESS TERMINATED', strike: Boolean(removed), footer: `Target: ${jidTag(target)}` });
       await sendPanel(sock, jid, msg, text, [target]);
 
     } else if (cmd === 'grants') {
       const list = [...grantedUsers];
       if (!list.length) {
-        await sendPanel(sock, jid, msg, panelBox('GRANTED OPERATORS', ['NONE — OWNER ONLY MODE']));
+        await sendPanel(sock, jid, msg, hud('ACCESS', 'OPERATOR ROSTER', ['NONE — OWNER ONLY MODE'], { icon: '🔐' }));
         return;
       }
-      const formatted = list.slice(0, 20).map((id, i) => `${i + 1}. ${jidTag(id)}`).join('\n');
-      await sendPanel(
-        sock,
-        jid,
-        msg,
-        `*${BRAND}*\n> GRANTED OPERATORS (${list.length})\n${formatted}`,
-        list.slice(0, 20)
-      );
+      const formatted = list.slice(0, 20).map((id, i) => `> \`${i + 1}.\` ${jidTag(id)}`).join('\n');
+      const text = [
+        `╬═❖ 🔐 *𝗙𝗢𝗥𝗕𝟭𝗗* // \`ACCESS\` ❖═╬`,
+        `> *GRANTED OPERATORS*  _(${list.length} IDs)_`,
+        `━━━━━━━━━━━━━━━`,
+        formatted,
+        `━━━━━━━━━━━━━━━`,
+        `_█▓▒░ 👑 FORB1D SYSTEM ░▒▓█_`,
+      ].join('\n');
+      await sendPanel(sock, jid, msg, text, list.slice(0, 20));
 
     // ---------- CORE ----------
     } else if (cmd === 'panel' || cmd === 'help') {
-      const text = panelBox('COMMAND MATRIX v3.3', [
-        `PREFIX : ${PREFIX} | CHAT : ${chatType} | ROLE : ${roleLabel}`,
-        `----------------------------------------`,
-        `[ CORE ]`,
-        `^panel   ^ping    ^alive   ^uptime`,
-        ``,
-        `[ ACCESS // OWNER ]`,
-        `^grant @u  ^revoke @u  ^grants`,
-        ``,
-        `[ FUN // DM + GC ]`,
-        `^vibe    ^judge   ^rate    ^hack`,
-        `^type    ^8ball   ^coin    ^roll`,
-        `^mock    ^react`,
-        ``,
-        `[ LOOPS // DM + GC ]`,
-        `^cs <msg> [sec]    |  ^uncs`,
-        `^gcnc <txt> [sec]  |  ^ungcnc`,
-        `^stopall           |  halt chat loops`,
-        ``,
-        `[ GROUP OPS ]`,
-        `^gcinfo  ^admins  ^who     ^ship`,
-        `^poll <q> | <opt1> | <opt2>`,
-        ``,
-        `[ UTILITIES ]`,
-        `^calc    ^info    ^timer   ^del`,
-      ]);
-      await sendPanel(sock, jid, msg, text, [], { human: false, readKey });
+      await sendPanel(sock, jid, msg, buildCommandShowcase(chatType, roleLabel), [], { human: false, readKey });
 
     } else if (cmd === 'ping') {
       const t0 = Date.now();
@@ -824,37 +879,39 @@ async function handleMessage(sock, msg) {
         sock,
         jid,
         msg,
-        '```[ FORB1D // MEASURING RTT... ]```',
+        `╬═❖ ⚡ *𝗙𝗢𝗥𝗕𝟭𝗗* // \`PING\` ❖═╬\n> _MEASURING LIVE WS RTT..._`,
         [],
         { human: false }
       );
       const rtt = Date.now() - t0;
-      const rating = rtt < 200 ? 'FAST' : rtt < 450 ? 'STABLE' : 'HIGH';
-      const text = panelBox('LATENCY CHECK', [
-        `WS RTT  : ${rtt} ms`,
-        `SIGNAL  : ${rating}`,
-        `ENGINE  : ZERO-LAG RAM CACHE`,
-        `ROLE    : ${roleLabel}`,
-      ]);
+      const rating = rtt < 180 ? 'ELITE' : rtt < 380 ? 'FAST' : 'STABLE';
+      const sigPct = rtt < 150 ? 100 : rtt < 300 ? 80 : rtt < 500 ? 60 : 40;
+      const text = hud('CORE', 'LATENCY TELEMETRY', [
+        `WS RTT : ${rtt} ms`,
+        `SIGNAL : ${bar(sigPct, 8)}`,
+        `TIER   : ${rating}`,
+        `ENGINE : ZERO-LAG RAM CACHE`,
+      ], { icon: '⚡', sub: `${chatType} • ${roleLabel}` });
       await editPanel(sock, jid, sent?.key, text);
 
     } else if (cmd === 'alive') {
       const ramMb = (process.memoryUsage().rss / 1024 / 1024).toFixed(1);
-      const text = panelBox('SYSTEM ONLINE', [
-        `STATUS  : ACTIVE (ZERO-LAG)`,
-        `AUTH    : RAM CACHE + POSTGRES`,
-        `GRANTS  : ${grantedUsers.size} ID(s)`,
-        `LOOPS   : CS(${csLoops.size}) GCNC(${gcncLoops.size})`,
-        `UPTIME  : ${formatUptime(Date.now() - startTime)}`,
-        `RAM     : ${ramMb} MB`,
-      ]);
+      const text = hud('CORE', 'SYSTEM ONLINE', [
+        `STATUS : ACTIVE (v4.0 HUD)`,
+        `AUTH   : RAM + POSTGRES`,
+        `GRANTS : ${grantedUsers.size} ID(s)`,
+        `LOOPS  : CS(${csLoops.size}) RS(${rsLoops.size}) GC(${gcncLoops.size})`,
+        `UPTIME : ${formatUptime(Date.now() - startTime)}`,
+        `RAM    : ${ramMb} MB`,
+      ], { icon: '👑', sub: 'RAILWAY NODE' });
       await sendPanel(sock, jid, msg, text, [], { human: false, readKey });
 
     } else if (cmd === 'uptime') {
-      const text = panelBox('SESSION RUNTIME', [
-        `UPTIME  : ${formatUptime(Date.now() - startTime)}`,
-        `CUTOFF  : ${formatUptime(getMsUntilCutoff())} left (10 PM IST)`,
-      ]);
+      const text = hud('CORE', 'SESSION RUNTIME', [
+        `UPTIME : ${formatUptime(Date.now() - startTime)}`,
+        `CUTOFF : ${formatUptime(getMsUntilCutoff())} left`,
+        `LIMIT  : 10:00 PM IST HARD STOP`,
+      ], { icon: '⏱️', sub: 'CLOCK TELEMETRY' });
       await sendPanel(sock, jid, msg, text, [], { human: false, readKey });
 
     // ---------- FUN (DM + GC) ----------
@@ -863,39 +920,33 @@ async function handleMessage(sock, msg) {
       const aura = Math.floor(Math.random() * 101);
       const iq = Math.floor(Math.random() * 75) + 75;
       const rank = aura >= 85 ? 'APEX' : aura >= 60 ? 'SOLID' : aura >= 35 ? 'MID' : 'COOKED';
-      const text = panelBox(
-        'VIBE SCANNER',
-        [
-          `AURA   : ${bar(aura)}`,
-          `ENERGY : ${iq} IQ`,
-          `CLASS  : ${rank}`,
-        ],
-        `Target: ${jidTag(target)}`
-      );
+      const text = hud('SCAN', 'VIBE TELEMETRY', [
+        `AURA  : ${bar(aura, 8)}`,
+        `BRAIN : ${iq} IQ`,
+        `CLASS : ${rank}`,
+      ], { icon: '🔮', sub: 'BIO-METRIC CHECK', footer: `Target: ${jidTag(target)}` });
       await sendPanel(sock, jid, msg, text, [target], { human: humanFun, readKey });
 
     } else if (cmd === 'judge') {
       const target = getTargetJid(msg, jid, sock, isGroup);
       const subject = args || extractQuotedText(ctx) || 'Target behavior';
       const [verdict, note] = VERDICTS[Math.floor(Math.random() * VERDICTS.length)];
-      const text = panelBox(
-        'FORB1D TRIBUNAL',
-        [
-          `CASE    : ${subject.slice(0, 36)}`,
-          `VERDICT : ${verdict}`,
-          `NOTE    : ${note}`,
-        ],
-        `Subject: ${jidTag(target)}`
-      );
+      const text = hud('COURT', 'FORB1D TRIBUNAL', [
+        `CASE    : ${subject.slice(0, 26)}`,
+        `VERDICT : ${verdict}`,
+        `NOTE    : ${note}`,
+      ], { icon: '⚖️', sub: 'HIGH COMMAND RULING', footer: `Subject: ${jidTag(target)}` });
       await sendPanel(sock, jid, msg, text, [target], { human: humanFun, readKey });
 
     } else if (cmd === 'rate') {
       const subject = args || extractQuotedText(ctx) || 'this';
       const score = Math.floor(Math.random() * 101);
-      const text = panelBox('FORB1D RATING ENGINE', [
-        `ITEM  : ${subject.slice(0, 36)}`,
-        `SCORE : ${bar(score)}`,
-      ]);
+      const tier = score >= 85 ? 'S-TIER' : score >= 65 ? 'A-TIER' : score >= 40 ? 'B-TIER' : 'F-TIER';
+      const text = hud('RATE', 'RATING ENGINE', [
+        `ITEM  : ${subject.slice(0, 26)}`,
+        `SCORE : ${bar(score, 8)}`,
+        `TIER  : ${tier}`,
+      ], { icon: '🎯', sub: 'PRECISION METER' });
       await sendPanel(sock, jid, msg, text, [], { human: humanFun, readKey });
 
     } else if (cmd === 'hack') {
@@ -905,83 +956,121 @@ async function handleMessage(sock, msg) {
         sock,
         jid,
         msg,
-        panelBox('BREACH SIMULATOR', ['[1/3] Locating target node...'], `Target: ${tag}`),
+        hud('BREACH', 'INJECTING PAYLOAD', [
+          `STAGE : [1/3] LOCATING NODE`,
+          `LOAD  : ${bar(30, 10)}`,
+        ], { icon: '☠️', sub: 'SIMULATOR', footer: `Target: ${tag}` }),
         [target],
         { human: humanFun, readKey }
       );
-      await sleep(1000);
+      await sleep(950);
       await editPanel(
         sock,
         jid,
         sent?.key,
-        panelBox('BREACH SIMULATOR', ['[2/3] Bypassing firewall...', '      Extracting vibe logs...'], `Target: ${tag}`),
+        hud('BREACH', 'BYPASSING FIREWALL', [
+          `STAGE : [2/3] DUMPING LOGS`,
+          `LOAD  : ${bar(75, 10)}`,
+        ], { icon: '☠️', sub: 'SIMULATOR', footer: `Target: ${tag}` }),
         [target]
       );
-      await sleep(1000);
+      await sleep(950);
       const results = [
-        '98% chance they leave people on read.',
-        'Browser history: 99% memes & 1% productivity.',
-        'Main character syndrome detected.',
-        'Firewall too weak — certified NPC.',
+        '98% chance leaves people on read.',
+        'History: 99% memes, 1% work.',
+        'Main character syndrome found.',
+        'Firewall weak — certified NPC.',
       ];
       const pick = results[Math.floor(Math.random() * results.length)];
       await editPanel(
         sock,
         jid,
         sent?.key,
-        panelBox('BREACH COMPLETE (SIM)', [`STATUS : COMPROMISED`, `REPORT : ${pick}`], `Target: ${tag}`),
+        hud('BREACH', 'SYSTEM COMPROMISED', [
+          `LOAD   : ${bar(100, 10)}`,
+          `STATUS : OWNED (SIM)`,
+          `INTEL  : ${pick}`,
+        ], { icon: '💀', sub: 'BREACH COMPLETE', footer: `Target: ${tag}` }),
         [target]
       );
 
     } else if (cmd === 'type') {
       if (!args) {
-        await sendPanel(sock, jid, msg, panelBox('USAGE', ['^type <short message>']), [], { readKey });
+        await sendPanel(sock, jid, msg, hud('TYPE', 'USAGE', ['^type <short message>'], { icon: '⌨️' }), [], { readKey });
         return;
       }
       const clean = args.slice(0, 80);
-      const sent = await sendPanel(sock, jid, msg, '```[ DECODING: ######## ]```', [], { readKey });
+      const sent = await sendPanel(
+        sock,
+        jid,
+        msg,
+        hud('DECODE', 'CIPHER STREAM', [`DATA : ████████████`, `SYNC : ${bar(25, 8)}`], { icon: '🧬' }),
+        [],
+        { readKey }
+      );
       const mid = Math.max(1, Math.floor(clean.length / 2));
-      await sleep(800);
-      await editPanel(sock, jid, sent?.key, '```' + clean.slice(0, mid) + '_```');
-      await sleep(800);
-      await editPanel(sock, jid, sent?.key, `*FORB1D // MSG*\n${clean}`);
+      await sleep(750);
+      await editPanel(
+        sock,
+        jid,
+        sent?.key,
+        hud('DECODE', 'CIPHER STREAM', [`DATA : ${clean.slice(0, mid)}_`, `SYNC : ${bar(65, 8)}`], { icon: '🧬' })
+      );
+      await sleep(750);
+      const finalCard = [
+        `╬═❖ ⚡ *𝗙𝗢𝗥𝗕𝟭𝗗* // \`BROADCAST\` ❖═╬`,
+        `> *${clean}*`,
+        `_█▓▒░ 👑 FORB1D SYSTEM ░▒▓█_`,
+      ].join('\n');
+      await editPanel(sock, jid, sent?.key, finalCard);
 
     } else if (cmd === '8ball') {
       if (!args) {
-        await sendPanel(sock, jid, msg, panelBox('USAGE', ['^8ball <your question>']), [], { readKey });
+        await sendPanel(sock, jid, msg, hud('ORACLE', 'USAGE', ['^8ball <your question>'], { icon: '🎱' }), [], { readKey });
         return;
       }
       const ans = EIGHT_BALL[Math.floor(Math.random() * EIGHT_BALL.length)];
-      const text = panelBox('FORB1D ORACLE', [
-        `Q : ${args.slice(0, 40)}`,
+      const text = hud('ORACLE', 'FORB1D PREDICTION', [
+        `Q : ${args.slice(0, 30)}`,
         `A : ${ans}`,
-      ]);
+      ], { icon: '🎱', sub: 'FATE ENGINE' });
       await sendPanel(sock, jid, msg, text, [], { human: humanFun, readKey });
 
     } else if (cmd === 'coin') {
       const side = Math.random() < 0.5 ? 'HEADS' : 'TAILS';
-      await sendPanel(sock, jid, msg, panelBox('COIN FLIP', [`RESULT : ${side}`]), [], { human: humanFun, readKey });
+      await sendPanel(sock, jid, msg, hud('RNG', 'COIN FLIP', [
+        `RESULT : ${side}`,
+        `ODDS   : 50 / 50`,
+      ], { icon: '🪙', sub: 'INSTANT DRAW' }), [], { human: humanFun, readKey });
 
     } else if (cmd === 'roll') {
       const max = Math.min(1000, Math.max(2, parseInt(args, 10) || 6));
       const val = Math.floor(Math.random() * max) + 1;
-      await sendPanel(sock, jid, msg, panelBox('DICE ROLL', [`RANGE  : 1 - ${max}`, `ROLLED : ${val}`]), [], { human: humanFun, readKey });
+      await sendPanel(sock, jid, msg, hud('RNG', 'DICE ENGINE', [
+        `RANGE  : 1 - ${max}`,
+        `ROLLED : ${val}`,
+      ], { icon: '🎲', sub: 'INSTANT DRAW' }), [], { human: humanFun, readKey });
 
     } else if (cmd === 'mock') {
       const src = args || extractQuotedText(ctx);
       if (!src) {
-        await sendPanel(sock, jid, msg, panelBox('USAGE', ['Reply to a msg with ^mock or type ^mock <text>']), [], { readKey });
+        await sendPanel(sock, jid, msg, hud('MOCK', 'USAGE', ['Reply with ^mock or ^mock <txt>'], { icon: '🎭' }), [], { readKey });
         return;
       }
       const mocked = [...src]
         .map((ch, i) => (i % 2 ? ch.toUpperCase() : ch.toLowerCase()))
         .join('');
-      await sendPanel(sock, jid, msg, `*FORB1D // MOCK*\n${mocked}`, [], { human: humanFun, readKey });
+      const card = [
+        `╬═❖ 🎭 *𝗙𝗢𝗥𝗕𝟭𝗗* // \`MOCK\` ❖═╬`,
+        `> *${mocked}*`,
+        `_█▓▒░ 👑 FORB1D SYSTEM ░▒▓█_`,
+      ].join('\n');
+      await sendPanel(sock, jid, msg, card, [], { human: humanFun, readKey });
 
     } else if (cmd === 'react') {
       const emoji = args.split(/\s+/)[0] || '🔥';
       if (!ctx?.stanzaId) {
-        await sendPanel(sock, jid, msg, panelBox('USAGE', ['Reply to any message with ^react 🔥']), [], { readKey });
+        await sendPanel(sock, jid, msg, hud('REACT', 'USAGE', ['Reply to any msg: ^react 🔥'], { icon: '🔥' }), [], { readKey });
         return;
       }
       const selfBare = normalizeId(sock.user?.id).split('@')[0];
@@ -994,19 +1083,18 @@ async function handleMessage(sock, msg) {
       if (isGroup && ctx.participant) reactKey.participant = ctx.participant;
       await sock.sendMessage(jid, { react: { text: emoji, key: reactKey } });
 
-    // ---------- LOOPS (^cs & ^gcnc) ----------
+    // ---------- OVERDRIVE LOOPS (^cs, ^rs, ^gcnc) ----------
     } else if (cmd === 'cs') {
       const parsed = parseTextAndDelay(args, 1000, 200);
       const textMsg = parsed.text.slice(0, 120);
       const delayMs = parsed.delayMs;
 
       if (!textMsg) {
-        await sendPanel(sock, jid, msg, panelBox('USAGE', [
+        await sendPanel(sock, jid, msg, hud('LOOPS', 'CS USAGE', [
           '^cs <text> [delay]',
-          'Example: ^cs hello test',
-          'Fast   : ^cs hello test 0.5',
-          'Stop   : ^uncs',
-        ]), [], { human: false, readKey });
+          'Ex: ^cs hello test 0.5',
+          'Stop: ^uncs',
+        ], { icon: '🔥' }), [], { human: false, readKey });
         return;
       }
 
@@ -1015,13 +1103,12 @@ async function handleMessage(sock, msg) {
       const state = { stopped: false, idx: 0, timer: null, inFlight: false, consecutiveErrors: 0 };
       csLoops.set(jid, state);
 
-      await sendPanel(sock, jid, msg, panelBox('CS LOOP ARMED', [
-        `MSG    : ${textMsg.slice(0, 32)}`,
-        `DELAY  : ${(delayMs / 1000).toFixed(2)}s`,
-        `SIZE   : BIG (${CS_STACK_LINES}x SPACED LINES)`,
-        `BY     : ${roleLabel}`,
-        `STOP   : ^uncs`,
-      ]), [], { human: false, readKey });
+      await sendPanel(sock, jid, msg, hud('LOOPS', 'CS ENGINE ARMED', [
+        `MSG   : ${textMsg.slice(0, 26)}`,
+        `DELAY : ${(delayMs / 1000).toFixed(2)}s`,
+        `SIZE  : ${CS_STACK_LINES}x SPACED STACK`,
+        `STOP  : ^uncs  |  ^stopall`,
+      ], { icon: '🔥', sub: `BY ${roleLabel}` }), [], { human: false, readKey });
 
       const tick = async () => {
         if (state.stopped || studyCutoffActive) {
@@ -1054,9 +1141,78 @@ async function handleMessage(sock, msg) {
           if (state.consecutiveErrors >= 5) {
             state.inFlight = false;
             stopCsLoop(jid);
-            await sendPanel(liveSock, jid, null, panelBox('CS AUTO-STOPPED', [
-              `REASON : 5 consecutive send errors`,
-            ]), [], { human: false });
+            await sendPanel(liveSock, jid, null, hud('ALERT', 'CS AUTO-STOPPED', [
+              `REASON : 5 consecutive errors`,
+            ], { icon: '⚠️', strike: true }), [], { human: false });
+            return;
+          }
+        } finally {
+          state.inFlight = false;
+        }
+
+        if (!state.stopped && !studyCutoffActive) {
+          state.timer = setTimeout(tick, delayMs);
+        }
+      };
+
+      state.timer = setTimeout(tick, delayMs);
+
+    } else if (cmd === 'rs') {
+      const parsed = parseTextAndDelay(args, 1000, 200);
+      const textMsg = parsed.text.slice(0, 80);
+      const delayMs = parsed.delayMs;
+
+      if (!textMsg) {
+        await sendPanel(sock, jid, msg, hud('LOOPS', 'RS USAGE', [
+          '^rs <text> [delay]',
+          'Ex: ^rs FORB1D ON TOP 0.5',
+          'Stop: ^unrs',
+        ], { icon: '👑' }), [], { human: false, readKey });
+        return;
+      }
+
+      stopRsLoop(jid);
+      const templates = buildRsTemplates(textMsg);
+      const state = { stopped: false, idx: 0, timer: null, inFlight: false, consecutiveErrors: 0 };
+      rsLoops.set(jid, state);
+
+      await sendPanel(sock, jid, msg, hud('LOOPS', 'RS ENGINE ARMED', [
+        `MSG   : ${textMsg.slice(0, 26)}`,
+        `DELAY : ${(delayMs / 1000).toFixed(2)}s`,
+        `STYLE : 5 FORB1D HUDs (${RS_STACK_LINES}x)`,
+        `STOP  : ^unrs  |  ^stopall`,
+      ], { icon: '👑', sub: `BY ${roleLabel}` }), [], { human: false, readKey });
+
+      const tick = async () => {
+        if (state.stopped || studyCutoffActive) {
+          stopRsLoop(jid);
+          return;
+        }
+        const liveSock = activeSock;
+        if (!liveSock || state.inFlight) {
+          state.timer = setTimeout(tick, delayMs);
+          return;
+        }
+
+        const line = templates[state.idx % templates.length];
+        state.idx += 1;
+        const formatted = formatBigRs(line, RS_STACK_LINES);
+        rememberPayload(formatted);
+
+        state.inFlight = true;
+        try {
+          const sent = await withTimeout(liveSock.sendMessage(jid, { text: formatted }), 8000);
+          trackSent(sent);
+          state.consecutiveErrors = 0;
+        } catch (err) {
+          state.consecutiveErrors += 1;
+          console.error('RS error:', err?.message || err);
+          if (state.consecutiveErrors >= 5) {
+            state.inFlight = false;
+            stopRsLoop(jid);
+            await sendPanel(liveSock, jid, null, hud('ALERT', 'RS AUTO-STOPPED', [
+              `REASON : 5 consecutive errors`,
+            ], { icon: '⚠️', strike: true }), [], { human: false });
             return;
           }
         } finally {
@@ -1072,7 +1228,7 @@ async function handleMessage(sock, msg) {
 
     } else if (cmd === 'gcnc') {
       if (!isGroup) {
-        await sendPanel(sock, jid, msg, panelBox('GROUP ONLY', ['Run ^gcnc <text> [delay] inside a GC.']), [], { human: false, readKey });
+        await sendPanel(sock, jid, msg, hud('GROUP', 'GROUP ONLY', ['Run ^gcnc <text> [sec] in a GC.'], { icon: '🛡️' }), [], { human: false, readKey });
         return;
       }
 
@@ -1081,11 +1237,11 @@ async function handleMessage(sock, msg) {
       const delayMs = parsed.delayMs;
 
       if (!baseName) {
-        await sendPanel(sock, jid, msg, panelBox('USAGE', [
+        await sendPanel(sock, jid, msg, hud('LOOPS', 'GCNC USAGE', [
           '^gcnc <text> [delay]',
-          'Example: ^gcnc test 1',
-          'Stop   : ^ungcnc',
-        ]), [], { human: false, readKey });
+          'Ex: ^gcnc test 1',
+          'Stop: ^ungcnc',
+        ], { icon: '⚡' }), [], { human: false, readKey });
         return;
       }
 
@@ -1094,13 +1250,12 @@ async function handleMessage(sock, msg) {
       const state = { stopped: false, idx: 0, timer: null, inFlight: false, consecutiveErrors: 0 };
       gcncLoops.set(jid, state);
 
-      await sendPanel(sock, jid, msg, panelBox('GCNC LOOP ARMED', [
-        `BASE   : ${baseName}`,
-        `DELAY  : ${(delayMs / 1000).toFixed(2)}s`,
-        `TEMPL  : 3 FORB1D KING`,
-        `BY     : ${roleLabel}`,
-        `STOP   : ^ungcnc`,
-      ]), [], { human: false, readKey });
+      await sendPanel(sock, jid, msg, hud('LOOPS', 'GCNC ENGINE ARMED', [
+        `BASE  : ${baseName}`,
+        `DELAY : ${(delayMs / 1000).toFixed(2)}s`,
+        `TEMPL : 3 FORB1D KING`,
+        `STOP  : ^ungcnc  |  ^stopall`,
+      ], { icon: '⚡', sub: `BY ${roleLabel}` }), [], { human: false, readKey });
 
       const tick = async () => {
         if (state.stopped || studyCutoffActive) {
@@ -1125,9 +1280,9 @@ async function handleMessage(sock, msg) {
           if (state.consecutiveErrors >= 5) {
             state.inFlight = false;
             stopGcncLoop(jid);
-            await sendPanel(liveSock, jid, null, panelBox('GCNC AUTO-STOPPED', [
-              `REASON : 5 consecutive errors (admin/rate-limit)`,
-            ]), [], { human: false });
+            await sendPanel(liveSock, jid, null, hud('ALERT', 'GCNC AUTO-STOPPED', [
+              `REASON : Admin / WA rate-limit`,
+            ], { icon: '⚠️', strike: true }), [], { human: false });
             return;
           }
         } finally {
@@ -1144,7 +1299,7 @@ async function handleMessage(sock, msg) {
     // ---------- GROUP OPS ----------
     } else if (cmd === 'gcinfo') {
       if (!isGroup) {
-        await sendPanel(sock, jid, msg, panelBox('GROUP ONLY', ['Run ^gcinfo inside a group chat.']), [], { readKey });
+        await sendPanel(sock, jid, msg, hud('GROUP', 'GROUP ONLY', ['Run ^gcinfo inside a GC.'], { icon: '🛡️' }), [], { readKey });
         return;
       }
       const meta = await getGroupMeta(sock, jid);
@@ -1152,40 +1307,46 @@ async function handleMessage(sock, msg) {
       const created = meta.creation
         ? new Date(meta.creation * 1000).toISOString().slice(0, 10)
         : 'N/A';
-      const text = panelBox('GROUP INTEL', [
-        `NAME    : ${meta.subject}`,
+      const text = hud('GROUP', 'SECTOR INTEL', [
+        `NAME    : ${meta.subject.slice(0, 24)}`,
         `MEMBERS : ${meta.participants.length}`,
         `ADMINS  : ${admins}`,
         `CREATED : ${created}`,
-        `DESC    : ${(meta.desc || 'None').slice(0, 60)}`,
-      ]);
+        `DESC    : ${(meta.desc || 'None').slice(0, 26)}`,
+      ], { icon: '🛡️', sub: 'GROUP METADATA' });
       await sendPanel(sock, jid, msg, text, [], { readKey });
 
     } else if (cmd === 'admins') {
       if (!isGroup) {
-        await sendPanel(sock, jid, msg, panelBox('GROUP ONLY', ['Run ^admins inside a group chat.']), [], { readKey });
+        await sendPanel(sock, jid, msg, hud('GROUP', 'GROUP ONLY', ['Run ^admins inside a GC.'], { icon: '🛡️' }), [], { readKey });
         return;
       }
       const meta = await getGroupMeta(sock, jid);
       const adminJids = meta.participants.filter((p) => p.admin).map((p) => p.id);
-      const list = adminJids.map((id, i) => `${i + 1}. ${jidTag(id)}`).join('\n');
-      const text = `*${BRAND}*\n> GROUP ADMINS (${adminJids.length})\n${list || 'None'}`;
+      const list = adminJids.map((id, i) => `> \`${i + 1}.\` ${jidTag(id)}`).join('\n');
+      const text = [
+        `╬═❖ 🛡️ *𝗙𝗢𝗥𝗕𝟭𝗗* // \`ADMINS\` ❖═╬`,
+        `> *COMMAND ROSTER*  _(${adminJids.length} Active)_`,
+        `━━━━━━━━━━━━━━━`,
+        list || '> _None_',
+        `━━━━━━━━━━━━━━━`,
+        `_█▓▒░ 👑 FORB1D SYSTEM ░▒▓█_`,
+      ].join('\n');
       await sendPanel(sock, jid, msg, text, adminJids, { readKey });
 
     } else if (cmd === 'who') {
       if (!isGroup) {
-        await sendPanel(sock, jid, msg, panelBox('GROUP ONLY', ['Run ^who <question> inside a group chat.']), [], { readKey });
+        await sendPanel(sock, jid, msg, hud('GROUP', 'GROUP ONLY', ['Run ^who <q> inside a GC.'], { icon: '🛡️' }), [], { readKey });
         return;
       }
       const meta = await getGroupMeta(sock, jid);
       const members = meta.participants.map((p) => p.id);
       const pick = members[Math.floor(Math.random() * members.length)];
       const q = args || 'is the main character?';
-      const text = panelBox(
-        'RANDOM SELECTOR',
-        [`QUERY  : ${q.slice(0, 40)}`, `STATUS : LOCKED`],
-        `Selected: ${jidTag(pick)}`
-      );
+      const text = hud('SELECT', 'TARGET LOCKED', [
+        `QUERY  : ${q.slice(0, 26)}`,
+        `STATUS : CONFIRMED`,
+      ], { icon: '🎯', sub: 'RANDOM SELECTOR', footer: `Selected: ${jidTag(pick)}` });
       await sendPanel(sock, jid, msg, text, [pick], { human: humanFun, readKey });
 
     } else if (cmd === 'ship') {
@@ -1204,25 +1365,24 @@ async function handleMessage(sock, msg) {
         u2 = jid;
       }
       const pct = Math.floor(Math.random() * 101);
-      const status = pct >= 80 ? 'ELITE MATCH' : pct >= 50 ? 'DECENT ODDS' : 'FRIENDZONE';
-      const text = panelBox(
-        'COMPATIBILITY SCAN',
-        [`MATCH  : ${bar(pct)}`, `STATUS : ${status}`],
-        `${jidTag(u1)} x ${jidTag(u2)}`
-      );
+      const status = pct >= 80 ? 'ELITE MATCH' : pct >= 50 ? 'SOLID ODDS' : 'FRIENDZONE';
+      const text = hud('SHIP', 'COMPATIBILITY SCAN', [
+        `SYNC   : ${bar(pct, 8)}`,
+        `STATUS : ${status}`,
+      ], { icon: '💘', sub: 'PAIR TELEMETRY', footer: `${jidTag(u1)} ╳ ${jidTag(u2)}` });
       await sendPanel(sock, jid, msg, text, [u1, u2], { human: humanFun, readKey });
 
     } else if (cmd === 'poll') {
       const segs = args.split('|').map((s) => s.trim()).filter(Boolean);
       if (segs.length < 3) {
-        await sendPanel(sock, jid, msg, panelBox('USAGE', ['^poll Question | Option 1 | Option 2']), [], { readKey });
+        await sendPanel(sock, jid, msg, hud('POLL', 'USAGE', ['^poll Question | Opt 1 | Opt 2'], { icon: '📊' }), [], { readKey });
         return;
       }
       const [question, ...options] = segs;
       const sent = await withTimeout(
         sock.sendMessage(jid, {
           poll: {
-            name: `FORB1D // ${question}`,
+            name: `⚡ 𝗙𝗢𝗥𝗕𝟭𝗗 // ${question}`,
             values: options.slice(0, 12),
             selectableCount: 1,
           },
@@ -1234,53 +1394,64 @@ async function handleMessage(sock, msg) {
     // ---------- UTILITIES ----------
     } else if (cmd === 'calc') {
       if (!args || args.length > 60 || !/^[0-9+\-*/().%\s]+$/.test(args)) {
-        await sendPanel(sock, jid, msg, panelBox('CALC ERROR', ['Use numbers & + - * / ( ) % only.', 'Example: ^calc (45*12)/3']), [], { readKey });
+        await sendPanel(sock, jid, msg, hud('CALC', 'INVALID INPUT', [
+          'Use 0-9 + - * / ( ) % only.',
+          'Ex: ^calc (45*12)/3',
+        ], { icon: '🧮' }), [], { readKey });
         return;
       }
       let result;
       try {
         result = Function(`"use strict"; return (${args})`)();
       } catch {
-        await sendPanel(sock, jid, msg, panelBox('CALC ERROR', ['Invalid math syntax.']), [], { readKey });
+        await sendPanel(sock, jid, msg, hud('CALC', 'SYNTAX ERROR', ['Check brackets/operators.'], { icon: '🧮' }), [], { readKey });
         return;
       }
       if (typeof result !== 'number' || !Number.isFinite(result)) {
-        await sendPanel(sock, jid, msg, panelBox('CALC ERROR', ['Invalid math result.']), [], { readKey });
+        await sendPanel(sock, jid, msg, hud('CALC', 'MATH ERROR', ['Result is not finite.'], { icon: '🧮' }), [], { readKey });
         return;
       }
-      await sendPanel(sock, jid, msg, panelBox('FORB1D CALCULATOR', [`EXPR   : ${args}`, `RESULT : ${result}`]), [], { readKey });
+      await sendPanel(sock, jid, msg, hud('CALC', 'COMPUTE RESULT', [
+        `EXPR   : ${args}`,
+        `RESULT : ${result}`,
+      ], { icon: '🧮', sub: 'MATH ENGINE' }), [], { readKey });
 
     } else if (cmd === 'info') {
       const target = getTargetJid(msg, jid, sock, isGroup);
-      const text = panelBox(
-        'TARGET INTEL',
-        [
-          `CHAT   : ${chatType}`,
-          `ID     : ${target.split('@')[0]}`,
-          `GRANT  : ${grantedUsers.has(target) ? 'YES' : 'NO'}`,
-          `MSG ID : ${(ctx?.stanzaId || msg.key.id || '').slice(0, 16)}`,
-        ],
-        `User: ${jidTag(target)}`
-      );
+      const text = hud('INTEL', 'TARGET DOSSIER', [
+        `CHAT   : ${chatType}`,
+        `ID     : ${target.split('@')[0]}`,
+        `GRANT  : ${grantedUsers.has(target) ? 'AUTHORIZED' : 'STANDARD'}`,
+        `MSG ID : ${(ctx?.stanzaId || msg.key.id || '').slice(0, 16)}`,
+      ], { icon: '🪪', sub: 'USER METADATA', footer: `User: ${jidTag(target)}` });
       await sendPanel(sock, jid, msg, text, [target], { readKey });
 
     } else if (cmd === 'timer') {
       const [secRaw, ...labelParts] = args.split(/\s+/);
       const secs = parseInt(secRaw, 10);
       if (!secs || secs < 5 || secs > 600) {
-        await sendPanel(sock, jid, msg, panelBox('USAGE', ['^timer <5-600 sec> [label]', 'Example: ^timer 60 break over']), [], { readKey });
+        await sendPanel(sock, jid, msg, hud('TIMER', 'USAGE', [
+          '^timer <5-600s> [label]',
+          'Ex: ^timer 60 break over',
+        ], { icon: '⏱️' }), [], { readKey });
         return;
       }
       const label = labelParts.join(' ') || 'Timer complete';
-      await sendPanel(sock, jid, msg, panelBox('TIMER ARMED', [`TIME  : ${secs}s`, `LABEL : ${label}`]), [], { readKey });
+      await sendPanel(sock, jid, msg, hud('TIMER', 'COUNTDOWN ARMED', [
+        `TIME  : ${secs}s`,
+        `LABEL : ${label.slice(0, 26)}`,
+      ], { icon: '⏱️', sub: 'ACTIVE CLOCK' }), [], { readKey });
       setTimeout(() => {
         if (studyCutoffActive || !activeSock) return;
-        sendPanel(activeSock, jid, null, panelBox('TIMER DONE', [`LABEL : ${label}`, `ELAPSED: ${secs}s`]), [], { human: false }).catch(() => {});
+        sendPanel(activeSock, jid, null, hud('TIMER', 'COUNTDOWN DONE', [
+          `LABEL   : ${label.slice(0, 26)}`,
+          `ELAPSED : ${secs}s`,
+        ], { icon: '🔔', sub: 'TIME UP' }), [], { human: false }).catch(() => {});
       }, secs * 1000);
 
     } else if (cmd === 'del') {
       if (!ctx?.stanzaId) {
-        await sendPanel(sock, jid, msg, panelBox('USAGE', ['Reply to your message with ^del']));
+        await sendPanel(sock, jid, msg, hud('DEL', 'USAGE', ['Reply to your msg with ^del'], { icon: '🗑️' }));
         return;
       }
       await sock.sendMessage(jid, {
@@ -1368,7 +1539,7 @@ async function startBot() {
       if (connection === 'open') {
         reconnectAttempts = 0;
         isStarting = false;
-        console.log(`${BRAND} v3.3 online (Zero-Lag RAM Cache + Big CS + Grants).`);
+        console.log('FORB1D // SYSTEM PANEL v4.0 HUD online.');
       }
 
       if (connection === 'close') {
@@ -1397,7 +1568,6 @@ async function startBot() {
       }
     });
 
-    // Dispatch every incoming message concurrently so one command NEVER lags another
     sock.ev.on('messages.upsert', ({ messages, type }) => {
       if (type !== 'notify' || studyCutoffActive) return;
       for (const msg of messages) {
