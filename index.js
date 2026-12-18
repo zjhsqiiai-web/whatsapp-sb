@@ -47,6 +47,8 @@ let studyCutoffActive = false;
 let isStarting = false;
 let grantsLoaded = false;
 let reconnectAttempts = 0;
+let activeCommandCount = 0;     // Priority lane: loops always yield while > 0
+let loopYieldUntil = 0;         // Brief post-command breathing window
 let flushAuthNow = async () => {};
 
 if (!DB_URL) {
@@ -92,6 +94,10 @@ function shuffleArray(list, avoidFirst = null) {
   return arr;
 }
 
+function hasActiveLoops() {
+  return csLoops.size > 0 || rsLoops.size > 0 || gcncLoops.size > 0;
+}
+
 // ---------------- WHATSAPP HUD OVERLAY ENGINE ----------------
 function bar(pct, size = 10) {
   const clamped = Math.max(0, Math.min(100, pct));
@@ -124,7 +130,7 @@ function hud(tag, title, lines, opts = {}) {
 function buildCommandShowcase(chatType, roleLabel) {
   return [
     `╬═❖ 👑 *𝗙𝗢𝗥𝗕𝟭𝗗 // 𝗦𝗬𝗦𝗧𝗘𝗠 𝗣𝗔𝗡𝗘𝗟* 👑 ❖═╬`,
-    `> \`v4.0 HUD\` • \`${chatType}\` • \`${roleLabel}\``,
+    `> \`v4.1 PRIORITY\` • \`${chatType}\` • \`${roleLabel}\``,
     `━━━━━━━━━━━━━━━`,
     `⚡ *CORE TELEMETRY*`,
     `> \`^panel\`  \`^ping\`  \`^alive\`  \`^uptime\``,
@@ -136,7 +142,7 @@ function buildCommandShowcase(chatType, roleLabel) {
     `> \`^cs <msg> [sec]\` ➔ \`^uncs\``,
     `> \`^rs <msg> [sec]\` ➔ \`^unrs\``,
     `> \`^gcnc <txt> [sec]\` ➔ \`^ungcnc\``,
-    `> \`^stopall\` _(instant halt)_`,
+    `> \`^stopall\` _(0ms master kill)_`,
     ``,
     `🎭 *FUN SUITE* _(DM + GC)_`,
     `> \`^vibe\`  \`^judge\`  \`^rate\`  \`^hack\``,
@@ -259,7 +265,7 @@ async function resolveAllIdsForTarget(sock, jid, isGroup, targetJid) {
   return [...found];
 }
 
-// ---------------- LOOP ENGINES (^cs, ^rs, ^gcnc) ----------------
+// ---------------- BULLETPROOF PRIORITY LOOP ENGINE ----------------
 const CS_EMOJIS = [
   '⚡', '🔥', '👑', '☠️', '💀', '😈', '⚔️', '🩸', '🖤', '💎',
   '🚀', '🎯', '💥', '⭐', '🌟', '✨', '🔱', '🛡️', '🕶️', '🎭',
@@ -316,37 +322,88 @@ function parseTextAndDelay(args, defaultMs, minMs, maxMs = 300_000) {
   return { text, delayMs };
 }
 
-function stopGcncLoop(jid) {
-  const entry = gcncLoops.get(jid);
+function stopLoopFromMap(map, jid) {
+  const entry = map.get(jid);
   if (!entry) return false;
   entry.stopped = true;
   clearTimeout(entry.timer);
-  gcncLoops.delete(jid);
+  map.delete(jid);
   return true;
 }
 
-function stopCsLoop(jid) {
-  const entry = csLoops.get(jid);
-  if (!entry) return false;
-  entry.stopped = true;
-  clearTimeout(entry.timer);
-  csLoops.delete(jid);
-  return true;
-}
-
-function stopRsLoop(jid) {
-  const entry = rsLoops.get(jid);
-  if (!entry) return false;
-  entry.stopped = true;
-  clearTimeout(entry.timer);
-  rsLoops.delete(jid);
-  return true;
-}
+const stopGcncLoop = (jid) => stopLoopFromMap(gcncLoops, jid);
+const stopCsLoop = (jid) => stopLoopFromMap(csLoops, jid);
+const stopRsLoop = (jid) => stopLoopFromMap(rsLoops, jid);
 
 function stopAllLoops() {
   for (const jid of [...gcncLoops.keys()]) stopGcncLoop(jid);
   for (const jid of [...csLoops.keys()]) stopCsLoop(jid);
   for (const jid of [...rsLoops.keys()]) stopRsLoop(jid);
+}
+
+// Unified runner: always yields to incoming commands + applies adaptive backpressure
+function startPriorityLoop({ map, jid, delayMs, label, runTick }) {
+  stopLoopFromMap(map, jid);
+  const state = { stopped: false, timer: null, inFlight: false, consecutiveErrors: 0 };
+  map.set(jid, state);
+
+  const schedule = (waitMs) => {
+    if (state.stopped || studyCutoffActive) return;
+    clearTimeout(state.timer);
+    state.timer = setTimeout(loopStep, Math.max(150, waitMs));
+  };
+
+  const loopStep = async () => {
+    if (state.stopped || studyCutoffActive) {
+      stopLoopFromMap(map, jid);
+      return;
+    }
+
+    // Priority lane: immediately yield whenever a command is active or just ran
+    if (activeCommandCount > 0 || Date.now() < loopYieldUntil) {
+      schedule(250);
+      return;
+    }
+
+    const liveSock = activeSock;
+    if (!liveSock || state.inFlight) {
+      schedule(delayMs);
+      return;
+    }
+
+    state.inFlight = true;
+    const t0 = Date.now();
+    let sendMs = 0;
+
+    try {
+      await runTick(liveSock, state);
+      sendMs = Date.now() - t0;
+      state.consecutiveErrors = 0;
+    } catch (err) {
+      sendMs = Date.now() - t0;
+      state.consecutiveErrors += 1;
+      console.error(`${label} error:`, err?.message || err);
+      if (state.consecutiveErrors >= 5) {
+        state.inFlight = false;
+        stopLoopFromMap(map, jid);
+        await sendPanel(liveSock, jid, null, hud('ALERT', `${label} AUTO-STOPPED`, [
+          `REASON : 5 consecutive errors`,
+        ], { icon: '⚠️', strike: true }), [], { human: false });
+        return;
+      }
+    } finally {
+      state.inFlight = false;
+    }
+
+    // Adaptive backpressure: if WA slows down (>1.2s), breathe so commands stay instant
+    const nextDelay = sendMs > 1200
+      ? Math.max(delayMs, Math.min(2500, sendMs))
+      : delayMs;
+    schedule(nextDelay);
+  };
+
+  schedule(delayMs);
+  return state;
 }
 
 // ---------------- HARD 10:00 PM IST STUDY CUTOFF ----------------
@@ -438,10 +495,11 @@ async function useFastPostgresAuthState() {
 
   const scheduleFlush = () => {
     if (flushTimer) return;
+    const interval = hasActiveLoops() ? 2500 : 1200;
     flushTimer = setTimeout(() => {
       flushTimer = null;
       void flushToDb();
-    }, 1200);
+    }, interval);
   };
 
   flushAuthNow = async () => {
@@ -527,7 +585,7 @@ function cacheMessage(id, message) {
 function markProcessed(id) {
   if (!id || processedIds.has(id)) return false;
   processedIds.add(id);
-  if (processedIds.size > 1500) processedIds.delete(processedIds.keys().next().value);
+  if (processedIds.size > 2000) processedIds.delete(processedIds.keys().next().value);
   return true;
 }
 
@@ -535,6 +593,16 @@ function rememberPayload(text) {
   if (!text) return;
   recentBotPayloads.add(text);
   setTimeout(() => recentBotPayloads.delete(text), 6000);
+}
+
+function extractTimestampMs(msg) {
+  const ts = msg?.messageTimestamp;
+  if (!ts) return 0;
+  if (typeof ts === 'number') return ts * 1000;
+  if (typeof ts === 'string') return Number(ts) * 1000;
+  if (typeof ts.toNumber === 'function') return ts.toNumber() * 1000;
+  if (typeof ts.low === 'number') return ts.low * 1000;
+  return Number(ts) * 1000 || 0;
 }
 
 function unwrapMessage(raw) {
@@ -606,7 +674,7 @@ function trackSent(sent) {
   if (sent?.key?.id) {
     botSentIds.add(sent.key.id);
     cacheMessage(sent.key.id, sent.message);
-    if (botSentIds.size > 600) botSentIds.delete(botSentIds.keys().next().value);
+    if (botSentIds.size > 800) botSentIds.delete(botSentIds.keys().next().value);
     setTimeout(() => botSentIds.delete(sent.key.id), 45_000);
   }
 }
@@ -709,18 +777,55 @@ const EIGHT_BALL = [
   'FORB1D ENGINE: ABSOLUTELY NOT.',
 ];
 
-// ---------------- NON-BLOCKING COMMAND HANDLER ----------------
-async function handleMessage(sock, msg) {
+// ---------------- SYNC 0ms PRE-PASS FOR KILL SWITCHES ----------------
+function syncKillPrepass(msg) {
+  if (!msg?.message || !msg?.key?.remoteJid) return null;
+  const jid = msg.key.remoteJid;
+  if (jid === 'status@broadcast') return null;
+  if (botSentIds.has(msg.key.id)) return null;
+
+  const isGroup = jid.endsWith('@g.us');
+  const isOwner = Boolean(msg.key.fromMe);
+  if (!isOwner && !isGrantedSender(msg, jid, isGroup)) return null;
+
+  const body = extractText(msg).trim();
+  if (!body.startsWith(PREFIX)) return null;
+
+  const firstSpace = body.indexOf(' ');
+  const cmd = (firstSpace === -1 ? body.slice(PREFIX.length) : body.slice(PREFIX.length, firstSpace)).trim().toLowerCase();
+
+  // Halt timers synchronously on tick 0 before any async work runs
+  if (cmd === 'uncs') return { cmd, cs: stopCsLoop(jid) };
+  if (cmd === 'unrs') return { cmd, rs: stopRsLoop(jid) };
+  if (cmd === 'ungcnc' && isGroup) return { cmd, gcnc: stopGcncLoop(jid) };
+  if (cmd === 'stopall') {
+    return {
+      cmd,
+      cs: stopCsLoop(jid),
+      rs: stopRsLoop(jid),
+      gcnc: stopGcncLoop(jid),
+    };
+  }
+  return null;
+}
+
+// ---------------- NON-BLOCKING PRIORITY COMMAND HANDLER ----------------
+async function handleMessage(sock, msg, upsertType, preKilled = null) {
+  let claimedPriority = false;
+
   try {
     if (!msg?.message || !msg?.key?.remoteJid) return;
     if (msg.key.remoteJid === 'status@broadcast') return;
 
-    const tsSec = Number(msg.messageTimestamp || 0);
-    if (tsSec && tsSec * 1000 < startTime - 30_000) return;
-
     cacheMessage(msg.key.id, msg.message);
     if (!markProcessed(msg.key.id)) return;
     if (botSentIds.has(msg.key.id)) return;
+
+    // For batched 'append' events, only allow fresh messages (blocks old history sync)
+    if (upsertType === 'append') {
+      const msgMs = extractTimestampMs(msg);
+      if (!msgMs || msgMs < startTime - 5000 || Date.now() - msgMs > 25_000) return;
+    }
 
     const jid = msg.key.remoteJid;
     const isGroup = jid.endsWith('@g.us');
@@ -743,6 +848,10 @@ async function handleMessage(sock, msg) {
     const readKey = isOwner ? null : msg.key;
     const roleLabel = isOwner ? 'OWNER' : 'GRANTED';
     const humanFun = isGranted;
+
+    // Claim Express Priority Lane so active loops pause immediately for this command
+    activeCommandCount += 1;
+    claimedPriority = true;
 
     if (isGranted) {
       const actorKey = getSenderIds(msg, jid, isGroup)[0] || jid;
@@ -767,20 +876,20 @@ async function handleMessage(sock, msg) {
       return;
     }
 
-    // ---------- PRIORITY INSTANT STOP COMMANDS (0ms HALT) ----------
+    // ---------- PRIORITY INSTANT STOP COMMANDS ----------
     if (cmd === 'uncs') {
-      const stopped = stopCsLoop(jid);
+      const stopped = preKilled ? preKilled.cs : stopCsLoop(jid);
       await sendPanel(sock, jid, msg, hud('LOOPS', 'CS LOOP HALTED', [
         `STATUS : ${stopped ? 'STOPPED IMMEDIATELY' : 'NO ACTIVE LOOP'}`,
-      ], { icon: '🛑', sub: 'KILL SWITCH', strike: stopped }), [], { human: false, readKey });
+      ], { icon: '🛑', sub: '0ms KILL SWITCH', strike: stopped }), [], { human: false, readKey });
       return;
     }
 
     if (cmd === 'unrs') {
-      const stopped = stopRsLoop(jid);
+      const stopped = preKilled ? preKilled.rs : stopRsLoop(jid);
       await sendPanel(sock, jid, msg, hud('LOOPS', 'RS LOOP HALTED', [
         `STATUS : ${stopped ? 'STOPPED IMMEDIATELY' : 'NO ACTIVE LOOP'}`,
-      ], { icon: '🛑', sub: 'KILL SWITCH', strike: stopped }), [], { human: false, readKey });
+      ], { icon: '🛑', sub: '0ms KILL SWITCH', strike: stopped }), [], { human: false, readKey });
       return;
     }
 
@@ -789,22 +898,22 @@ async function handleMessage(sock, msg) {
         await sendPanel(sock, jid, msg, hud('GROUP', 'GROUP ONLY', ['Run ^ungcnc inside a GC.'], { icon: '🛡️' }), [], { human: false, readKey });
         return;
       }
-      const stopped = stopGcncLoop(jid);
+      const stopped = preKilled ? preKilled.gcnc : stopGcncLoop(jid);
       await sendPanel(sock, jid, msg, hud('LOOPS', 'GCNC HALTED', [
         `STATUS : ${stopped ? 'STOPPED IMMEDIATELY' : 'NO ACTIVE LOOP'}`,
-      ], { icon: '🛑', sub: 'KILL SWITCH', strike: stopped }), [], { human: false, readKey });
+      ], { icon: '🛑', sub: '0ms KILL SWITCH', strike: stopped }), [], { human: false, readKey });
       return;
     }
 
     if (cmd === 'stopall') {
-      const s1 = stopCsLoop(jid);
-      const s2 = stopRsLoop(jid);
-      const s3 = stopGcncLoop(jid);
+      const s1 = preKilled ? preKilled.cs : stopCsLoop(jid);
+      const s2 = preKilled ? preKilled.rs : stopRsLoop(jid);
+      const s3 = preKilled ? preKilled.gcnc : stopGcncLoop(jid);
       await sendPanel(sock, jid, msg, hud('LOOPS', 'ALL LOOPS HALTED', [
         `CS   : ${s1 ? 'STOPPED' : 'IDLE'}`,
         `RS   : ${s2 ? 'STOPPED' : 'IDLE'}`,
         `GCNC : ${s3 ? 'STOPPED' : 'IDLE'}`,
-      ], { icon: '🛑', sub: 'MASTER KILL SWITCH', strike: s1 || s2 || s3 }), [], { human: false, readKey });
+      ], { icon: '🛑', sub: '0ms MASTER KILL', strike: s1 || s2 || s3 }), [], { human: false, readKey });
       return;
     }
 
@@ -890,14 +999,14 @@ async function handleMessage(sock, msg) {
         `WS RTT : ${rtt} ms`,
         `SIGNAL : ${bar(sigPct, 8)}`,
         `TIER   : ${rating}`,
-        `ENGINE : ZERO-LAG RAM CACHE`,
+        `ENGINE : v4.1 PRIORITY LANE`,
       ], { icon: '⚡', sub: `${chatType} • ${roleLabel}` });
       await editPanel(sock, jid, sent?.key, text);
 
     } else if (cmd === 'alive') {
       const ramMb = (process.memoryUsage().rss / 1024 / 1024).toFixed(1);
       const text = hud('CORE', 'SYSTEM ONLINE', [
-        `STATUS : ACTIVE (v4.0 HUD)`,
+        `STATUS : ACTIVE (v4.1 PRIORITY)`,
         `AUTH   : RAM + POSTGRES`,
         `GRANTS : ${grantedUsers.size} ID(s)`,
         `LOOPS  : CS(${csLoops.size}) RS(${rsLoops.size}) GC(${gcncLoops.size})`,
@@ -1098,64 +1207,33 @@ async function handleMessage(sock, msg) {
         return;
       }
 
-      stopCsLoop(jid);
       let emojiDeck = shuffleArray(CS_EMOJIS);
-      const state = { stopped: false, idx: 0, timer: null, inFlight: false, consecutiveErrors: 0 };
-      csLoops.set(jid, state);
+      let idx = 0;
 
       await sendPanel(sock, jid, msg, hud('LOOPS', 'CS ENGINE ARMED', [
         `MSG   : ${textMsg.slice(0, 26)}`,
-        `DELAY : ${(delayMs / 1000).toFixed(2)}s`,
+        `DELAY : ${(delayMs / 1000).toFixed(2)}s (AUTO-SHIELD)`,
         `SIZE  : ${CS_STACK_LINES}x SPACED STACK`,
         `STOP  : ^uncs  |  ^stopall`,
       ], { icon: '🔥', sub: `BY ${roleLabel}` }), [], { human: false, readKey });
 
-      const tick = async () => {
-        if (state.stopped || studyCutoffActive) {
-          stopCsLoop(jid);
-          return;
-        }
-        const liveSock = activeSock;
-        if (!liveSock || state.inFlight) {
-          state.timer = setTimeout(tick, delayMs);
-          return;
-        }
-
-        if (state.idx >= emojiDeck.length) {
-          const lastEmoji = emojiDeck[emojiDeck.length - 1];
-          emojiDeck = shuffleArray(CS_EMOJIS, lastEmoji);
-          state.idx = 0;
-        }
-        const emoji = emojiDeck[state.idx++];
-        const formatted = formatBigStackedCs(textMsg, emoji, CS_STACK_LINES);
-        rememberPayload(formatted);
-
-        state.inFlight = true;
-        try {
+      startPriorityLoop({
+        map: csLoops,
+        jid,
+        delayMs,
+        label: 'CS',
+        runTick: async (liveSock) => {
+          if (idx >= emojiDeck.length) {
+            emojiDeck = shuffleArray(CS_EMOJIS, emojiDeck[emojiDeck.length - 1]);
+            idx = 0;
+          }
+          const emoji = emojiDeck[idx++];
+          const formatted = formatBigStackedCs(textMsg, emoji, CS_STACK_LINES);
+          rememberPayload(formatted);
           const sent = await withTimeout(liveSock.sendMessage(jid, { text: formatted }), 8000);
           trackSent(sent);
-          state.consecutiveErrors = 0;
-        } catch (err) {
-          state.consecutiveErrors += 1;
-          console.error('CS error:', err?.message || err);
-          if (state.consecutiveErrors >= 5) {
-            state.inFlight = false;
-            stopCsLoop(jid);
-            await sendPanel(liveSock, jid, null, hud('ALERT', 'CS AUTO-STOPPED', [
-              `REASON : 5 consecutive errors`,
-            ], { icon: '⚠️', strike: true }), [], { human: false });
-            return;
-          }
-        } finally {
-          state.inFlight = false;
-        }
-
-        if (!state.stopped && !studyCutoffActive) {
-          state.timer = setTimeout(tick, delayMs);
-        }
-      };
-
-      state.timer = setTimeout(tick, delayMs);
+        },
+      });
 
     } else if (cmd === 'rs') {
       const parsed = parseTextAndDelay(args, 1000, 200);
@@ -1171,60 +1249,30 @@ async function handleMessage(sock, msg) {
         return;
       }
 
-      stopRsLoop(jid);
       const templates = buildRsTemplates(textMsg);
-      const state = { stopped: false, idx: 0, timer: null, inFlight: false, consecutiveErrors: 0 };
-      rsLoops.set(jid, state);
+      let idx = 0;
 
       await sendPanel(sock, jid, msg, hud('LOOPS', 'RS ENGINE ARMED', [
         `MSG   : ${textMsg.slice(0, 26)}`,
-        `DELAY : ${(delayMs / 1000).toFixed(2)}s`,
+        `DELAY : ${(delayMs / 1000).toFixed(2)}s (AUTO-SHIELD)`,
         `STYLE : 5 FORB1D HUDs (${RS_STACK_LINES}x)`,
         `STOP  : ^unrs  |  ^stopall`,
       ], { icon: '👑', sub: `BY ${roleLabel}` }), [], { human: false, readKey });
 
-      const tick = async () => {
-        if (state.stopped || studyCutoffActive) {
-          stopRsLoop(jid);
-          return;
-        }
-        const liveSock = activeSock;
-        if (!liveSock || state.inFlight) {
-          state.timer = setTimeout(tick, delayMs);
-          return;
-        }
-
-        const line = templates[state.idx % templates.length];
-        state.idx += 1;
-        const formatted = formatBigRs(line, RS_STACK_LINES);
-        rememberPayload(formatted);
-
-        state.inFlight = true;
-        try {
+      startPriorityLoop({
+        map: rsLoops,
+        jid,
+        delayMs,
+        label: 'RS',
+        runTick: async (liveSock) => {
+          const line = templates[idx % templates.length];
+          idx += 1;
+          const formatted = formatBigRs(line, RS_STACK_LINES);
+          rememberPayload(formatted);
           const sent = await withTimeout(liveSock.sendMessage(jid, { text: formatted }), 8000);
           trackSent(sent);
-          state.consecutiveErrors = 0;
-        } catch (err) {
-          state.consecutiveErrors += 1;
-          console.error('RS error:', err?.message || err);
-          if (state.consecutiveErrors >= 5) {
-            state.inFlight = false;
-            stopRsLoop(jid);
-            await sendPanel(liveSock, jid, null, hud('ALERT', 'RS AUTO-STOPPED', [
-              `REASON : 5 consecutive errors`,
-            ], { icon: '⚠️', strike: true }), [], { human: false });
-            return;
-          }
-        } finally {
-          state.inFlight = false;
-        }
-
-        if (!state.stopped && !studyCutoffActive) {
-          state.timer = setTimeout(tick, delayMs);
-        }
-      };
-
-      state.timer = setTimeout(tick, delayMs);
+        },
+      });
 
     } else if (cmd === 'gcnc') {
       if (!isGroup) {
@@ -1245,56 +1293,27 @@ async function handleMessage(sock, msg) {
         return;
       }
 
-      stopGcncLoop(jid);
       const templates = buildGcncTemplates(baseName);
-      const state = { stopped: false, idx: 0, timer: null, inFlight: false, consecutiveErrors: 0 };
-      gcncLoops.set(jid, state);
+      let idx = 0;
 
       await sendPanel(sock, jid, msg, hud('LOOPS', 'GCNC ENGINE ARMED', [
         `BASE  : ${baseName}`,
-        `DELAY : ${(delayMs / 1000).toFixed(2)}s`,
+        `DELAY : ${(delayMs / 1000).toFixed(2)}s (AUTO-SHIELD)`,
         `TEMPL : 3 FORB1D KING`,
         `STOP  : ^ungcnc  |  ^stopall`,
       ], { icon: '⚡', sub: `BY ${roleLabel}` }), [], { human: false, readKey });
 
-      const tick = async () => {
-        if (state.stopped || studyCutoffActive) {
-          stopGcncLoop(jid);
-          return;
-        }
-        const liveSock = activeSock;
-        if (!liveSock || state.inFlight) {
-          state.timer = setTimeout(tick, delayMs);
-          return;
-        }
-
-        const subject = templates[state.idx % templates.length];
-        state.idx += 1;
-        state.inFlight = true;
-        try {
+      startPriorityLoop({
+        map: gcncLoops,
+        jid,
+        delayMs,
+        label: 'GCNC',
+        runTick: async (liveSock) => {
+          const subject = templates[idx % templates.length];
+          idx += 1;
           await withTimeout(liveSock.groupUpdateSubject(jid, subject), 8000);
-          state.consecutiveErrors = 0;
-        } catch (err) {
-          state.consecutiveErrors += 1;
-          console.error('GCNC error:', err?.message || err);
-          if (state.consecutiveErrors >= 5) {
-            state.inFlight = false;
-            stopGcncLoop(jid);
-            await sendPanel(liveSock, jid, null, hud('ALERT', 'GCNC AUTO-STOPPED', [
-              `REASON : Admin / WA rate-limit`,
-            ], { icon: '⚠️', strike: true }), [], { human: false });
-            return;
-          }
-        } finally {
-          state.inFlight = false;
-        }
-
-        if (!state.stopped && !studyCutoffActive) {
-          state.timer = setTimeout(tick, delayMs);
-        }
-      };
-
-      state.timer = setTimeout(tick, delayMs);
+        },
+      });
 
     // ---------- GROUP OPS ----------
     } else if (cmd === 'gcinfo') {
@@ -1464,6 +1483,11 @@ async function handleMessage(sock, msg) {
     }
   } catch (err) {
     console.error('Message handler fallback:', err?.message || err);
+  } finally {
+    if (claimedPriority) {
+      activeCommandCount = Math.max(0, activeCommandCount - 1);
+      loopYieldUntil = Date.now() + 500;
+    }
   }
 }
 
@@ -1539,7 +1563,7 @@ async function startBot() {
       if (connection === 'open') {
         reconnectAttempts = 0;
         isStarting = false;
-        console.log('FORB1D // SYSTEM PANEL v4.0 HUD online.');
+        console.log('FORB1D // SYSTEM PANEL v4.1 PRIORITY online.');
       }
 
       if (connection === 'close') {
@@ -1568,10 +1592,18 @@ async function startBot() {
       }
     });
 
+    // Accept live 'notify' AND fresh 'append' events; kill switches execute synchronously first
     sock.ev.on('messages.upsert', ({ messages, type }) => {
-      if (type !== 'notify' || studyCutoffActive) return;
+      if ((type !== 'notify' && type !== 'append') || studyCutoffActive) return;
+
+      const preKilledMap = new Map();
       for (const msg of messages) {
-        void handleMessage(sock, msg);
+        const hit = syncKillPrepass(msg);
+        if (hit && msg?.key?.id) preKilledMap.set(msg.key.id, hit);
+      }
+
+      for (const msg of messages) {
+        void handleMessage(sock, msg, type, preKilledMap.get(msg?.key?.id) || null);
       }
     });
   } catch (err) {
