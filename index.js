@@ -22,7 +22,7 @@ console.info = (...args) => { if (!isSignalNoise(args)) _origInfo(...args); };
 const PREFIX = '^';
 const PHONE_NUMBER = (process.env.PHONE_NUMBER || '').replace(/\D/g, '');
 const DB_URL = process.env.DATABASE_URL || '';
-const GRANTED_COOLDOWN_MS = 2000;
+const GRANTED_COOLDOWN_MS = 1200;
 const CS_STACK_LINES = 20;
 const RS_STACK_LINES = 16;
 
@@ -43,6 +43,7 @@ const retryMap = new Map();          // key -> { val, ts }
 
 const grantedUsers = new Set();
 const snipeChats = new Set();        // Watched chat JIDs (persisted in Postgres)
+const autoReactMap = new Map();      // normalizedUserId -> { emoji, displayJid } (persisted in Postgres)
 const activeUserTimers = new Set();
 const gcncLoops = new Map();         // jid -> loop state
 const csLoops = new Map();           // jid -> loop state
@@ -77,9 +78,10 @@ let activeCommandCount = 0;
 let loopYieldUntil = 0;
 let reconnectTimer = null;
 
-let authStore = null;       // Single-init RAM+Postgres auth store
+let authStore = null;
 let grantsLoaded = false;
 let snipeChatsLoaded = false;
+let autoReactLoaded = false;
 let loopsRestored = false;
 let flushAuthNow = async () => {};
 
@@ -136,6 +138,17 @@ function shuffleArray(list, avoidFirst = null) {
   return arr;
 }
 
+function extractFirstGrapheme(str) {
+  const clean = (str || '').trim();
+  if (!clean) return '';
+  if (typeof Intl !== 'undefined' && Intl.Segmenter) {
+    const seg = new Intl.Segmenter('en', { granularity: 'grapheme' });
+    const first = seg.segment(clean)[Symbol.iterator]().next().value;
+    return first?.segment || '';
+  }
+  return [...clean][0] || '';
+}
+
 function hasActiveLoops() {
   return csLoops.size > 0 || rsLoops.size > 0 || gcncLoops.size > 0;
 }
@@ -174,7 +187,7 @@ const watchdogInterval = setInterval(() => {
   }
 }, 30_000);
 
-// ---------------- WHATSAPP HUD OVERLAY ENGINE ----------------
+// ---------------- CLEAN MINIMALIST HUD & SHOWCASE ENGINE ----------------
 function bar(pct, size = 10) {
   const clamped = Math.max(0, Math.min(100, pct));
   const filled = Math.round((clamped / 100) * size);
@@ -183,63 +196,66 @@ function bar(pct, size = 10) {
 
 function hud(tag, title, lines, opts = {}) {
   const {
-    icon = '⚡',
-    sub = 'SYSTEM OVERLAY',
+    icon = '◈',
+    sub = 'SYSTEM',
     footer = '',
-    badge = 'FORB1D SYSTEM',
+    badge = 'FORB1D // v7.0',
     strike = false,
   } = opts;
 
   const heading = strike ? `~*${title}*~` : `*${title}*`;
   const out = [
-    `╬═❖ ${icon} *𝗙𝗢𝗥𝗕𝟭𝗗* // \`${tag}\` ❖═╬`,
-    `> ${heading}  _${sub}_`,
+    `${icon} *𝗙𝗢𝗥𝗕𝟭𝗗* ⟐ \`${tag}\``,
+    `▸ ${heading}  _${sub}_`,
     '```',
     ...lines,
     '```',
   ];
-  if (footer) out.push(`▸ ${footer}`);
-  out.push(`_█▓▒░ 👑 ${badge} ░▒▓█_`);
+  if (footer) out.push(`╰▸ ${footer}`);
+  out.push(`⟐ _${badge}_`);
   return out.join('\n');
 }
 
 function buildCommandShowcase(chatType, roleLabel) {
   return [
-    `╬═❖ 👑 *𝗙𝗢𝗥𝗕𝟭𝗗 // 𝗦𝗬𝗦𝗧𝗘𝗠 𝗣𝗔𝗡𝗘𝗟* 👑 ❖═╬`,
-    `> \`v6.0 SNIPE+HUD\` • \`${chatType}\` • \`${roleLabel}\``,
-    `━━━━━━━━━━━━━━━`,
-    `⚡ *CORE TELEMETRY*`,
-    `> \`^panel\`  \`^ping\`  \`^alive\`  \`^uptime\``,
+    `◈ *𝗙𝗢𝗥𝗕𝟭𝗗 // 𝗖𝗢𝗠𝗠𝗔𝗡𝗗 𝗛𝗨𝗕* ◈`,
+    `▸ \`v7.0\` · \`${chatType}\` · \`${roleLabel}\``,
     ``,
-    `👁️ *SNIPE & RADAR* _(DM Alerts)_`,
-    `> \`^snipe\`  \`^unsnipe\`  \`^snipes\``,
-    `> \`^radar @u\`  \`^unradar @u\`  \`^radars\``,
+    `┌─ *CORE*`,
+    `│ \`^panel\`  \`^ping\`  \`^alive\``,
+    `└ \`^uptime\`  \`^info\`  \`^del\``,
     ``,
-    `👻 *OP PRESENCE ENGINE*`,
-    `> \`^p typing\`  \`^p rec\`  \`^p glitch\``,
-    `> \`^p mirror\`  \`^p fake <sec> [rec]\``,
-    `> \`^p online\`  \`^p ghost\`  \`^p off\``,
+    `┌─ *INTERCEPT & RADAR* _(DM Alerts)_`,
+    `│ \`^snipe\`  \`^unsnipe\`  \`^snipes\``,
+    `└ \`^radar\`  \`^unradar\`  \`^radars\``,
     ``,
-    `🔐 *ACCESS CONTROL* _(Owner)_`,
-    `> \`^grant @u\`  \`^revoke @u\`  \`^grants\``,
+    `┌─ *AUTO-REACT* _(Unlimited Users)_`,
+    `│ \`^autoreact @u1 @u2 <emoji>\``,
+    `└ \`^unautoreact\`  \`^autoreacts\``,
     ``,
-    `🔥 *AUTO-RESUME LOOPS* _(DM + GC)_`,
-    `> \`^cs <msg> [sec]\` ➔ \`^uncs\``,
-    `> \`^rs <msg> [sec]\` ➔ \`^unrs\``,
-    `> \`^gcnc <txt> [sec]\` ➔ \`^ungcnc\``,
-    `> \`^stopall\` _(0ms master kill)_`,
+    `┌─ *PRESENCE*  _(\`^p <mode>\`)_`,
+    `│ \`typing\` · \`rec\` · \`glitch\` · \`mirror\``,
+    `│ \`fake <sec> [rec]\` · \`online\` · \`ghost\``,
+    `└ \`off\` · \`alloff\``,
     ``,
-    `🎭 *FUN SUITE* _(DM + GC)_`,
-    `> \`^vibe\`  \`^judge\`  \`^rate\`  \`^hack\``,
-    `> \`^type\`  \`^8ball\`  \`^coin\`  \`^roll\``,
-    `> \`^mock\`  \`^react\``,
+    `┌─ *GROUP OPS*`,
+    `│ \`^gccreate [name] @u1 @u2\``,
+    `│ \`^gcinfo\`  \`^admins\`  \`^poll\``,
+    `└ \`^who\`  \`^ship\``,
     ``,
-    `🛡️ *GROUP OPS & UTILS*`,
-    `> \`^gcinfo\`  \`^admins\`  \`^who\`  \`^ship\``,
-    `> \`^poll q | a | b\`  \`^calc\`  \`^info\``,
-    `> \`^timer <sec>\`  \`^del\``,
-    `━━━━━━━━━━━━━━━`,
-    `_█▓▒░ ☠️ 𝗙𝗢𝗥𝗕𝟭𝗗 𝗢𝗡 𝗧𝗢𝗣 ░▒▓█_`,
+    `┌─ *LOOPS* _(Auto-Resume)_`,
+    `│ \`^cs\` ➔ \`^uncs\`   \`^rs\` ➔ \`^unrs\``,
+    `└ \`^gcnc\` ➔ \`^ungcnc\`  \`^stopall\``,
+    ``,
+    `┌─ *FUN & UTILS*`,
+    `│ \`^vibe\`  \`^judge\`  \`^rate\`  \`^hack\``,
+    `│ \`^type\`  \`^8ball\`  \`^coin\`  \`^roll\``,
+    `└ \`^mock\`  \`^react\`  \`^calc\`  \`^timer\``,
+    ``,
+    `┌─ *ACCESS* _(Full Clearance)_`,
+    `└ \`^grant\`  \`^revoke\`  \`^grants\``,
+    ``,
+    `⟐ _FORB1D // ZERO-LEAK ENGINE_`,
   ].join('\n');
 }
 
@@ -362,6 +378,13 @@ function getSenderIds(msg, jid, isGroup) {
   return [...new Set(raw.map(normalizeId).filter(Boolean))];
 }
 
+function getActualSenderIds(sock, msg, jid, isGroup) {
+  if (msg.key.fromMe) {
+    return [...new Set([sock?.user?.id, sock?.user?.lid].map(normalizeId).filter(Boolean))];
+  }
+  return getSenderIds(msg, jid, isGroup);
+}
+
 function isGrantedSender(msg, jid, isGroup) {
   return getSenderIds(msg, jid, isGroup).some((id) => grantedUsers.has(id));
 }
@@ -384,6 +407,108 @@ async function resolveAllIdsForTarget(sock, jid, isGroup, targetJid) {
   } catch {}
 
   return [...found];
+}
+
+// ---------------- AUTO-REACT ENGINE (POSTGRES PERSISTED, UNLIMITED USERS) ----------------
+async function initAutoReactTable() {
+  if (autoReactLoaded) return;
+  await dbQuery(`
+    CREATE TABLE IF NOT EXISTS wa_autoreact (
+      user_id TEXT PRIMARY KEY,
+      emoji TEXT NOT NULL,
+      display_jid TEXT NOT NULL,
+      added_at BIGINT NOT NULL
+    )
+  `);
+  const { rows } = await dbQuery('SELECT user_id, emoji, display_jid FROM wa_autoreact');
+  autoReactMap.clear();
+  for (const row of rows) {
+    autoReactMap.set(normalizeId(row.user_id), {
+      emoji: row.emoji,
+      displayJid: normalizeId(row.display_jid),
+    });
+  }
+  autoReactLoaded = true;
+  console.log(`Loaded ${autoReactMap.size} auto-react rule ID(s) from Postgres.`);
+}
+
+async function setAutoReactForIds(ids, emoji, displayJid) {
+  const unique = [...new Set(ids.map(normalizeId).filter(Boolean))];
+  const preferred = toPreferredDmJid(displayJid) || unique[0];
+  if (!unique.length || !emoji) return [];
+  const now = Date.now();
+  for (const id of unique) {
+    autoReactMap.set(id, { emoji, displayJid: preferred });
+    await dbQuery(
+      `INSERT INTO wa_autoreact (user_id, emoji, display_jid, added_at)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (user_id) DO UPDATE SET
+         emoji = EXCLUDED.emoji,
+         display_jid = EXCLUDED.display_jid,
+         added_at = EXCLUDED.added_at`,
+      [id, emoji, preferred, now]
+    );
+  }
+  return unique;
+}
+
+async function removeAutoReactForIds(ids) {
+  const unique = [...new Set(ids.map(normalizeId).filter(Boolean))];
+  if (!unique.length) return 0;
+  let removed = 0;
+  for (const id of unique) {
+    if (autoReactMap.delete(id)) removed++;
+  }
+  await dbQuery('DELETE FROM wa_autoreact WHERE user_id = ANY($1::text[])', [unique]);
+  return removed;
+}
+
+async function clearAllAutoReacts() {
+  const count = autoReactMap.size;
+  autoReactMap.clear();
+  await dbQuery('DELETE FROM wa_autoreact');
+  return count;
+}
+
+function getUniqueAutoReactEntries() {
+  const byDisplay = new Map();
+  for (const entry of autoReactMap.values()) {
+    const key = toPreferredDmJid(entry.displayJid);
+    if (key && !byDisplay.has(key)) byDisplay.set(key, entry.emoji);
+  }
+  return [...byDisplay.entries()]; // [[displayJid, emoji], ...]
+}
+
+function checkAutoReact(sock, msg, upsertType) {
+  if (!autoReactMap.size || !msg?.key?.id || !msg?.message) return;
+  if (isBotSentId(msg.key.id)) return;
+  if (upsertType === 'append') {
+    const msgMs = extractTimestampMs(msg);
+    if (!msgMs || msgMs < startTime - 3000 || Date.now() - msgMs > 20_000) return;
+  }
+
+  const raw = msg.message;
+  if (raw.reactionMessage || raw.protocolMessage || raw.editedMessage || raw.secretEncryptedMessage) return;
+
+  const jid = normalizeId(msg.key.remoteJid);
+  if (!jid || jid === 'status@broadcast') return;
+  const isGroup = jid.endsWith('@g.us');
+
+  const senderIds = getActualSenderIds(sock, msg, jid, isGroup);
+  let matchedEmoji = null;
+
+  for (const id of senderIds) {
+    const hit = autoReactMap.get(id) || autoReactMap.get(toPreferredDmJid(id));
+    if (hit?.emoji) {
+      matchedEmoji = hit.emoji;
+      break;
+    }
+  }
+  if (!matchedEmoji) return;
+
+  void sock.sendMessage(jid, {
+    react: { text: matchedEmoji, key: msg.key },
+  }).catch(() => {});
 }
 
 // ---------------- SNIPE WATCH PERSISTENCE & VAULT ----------------
@@ -463,7 +588,6 @@ function recordForSnipe(msg) {
   if (!jid || jid === 'status@broadcast') return;
   if (isBotSentId(msg.key.id)) return;
 
-  // Skip protocol/control frames so we don't overwrite real originals
   const raw = msg.message;
   if (raw.protocolMessage || raw.editedMessage || raw.secretEncryptedMessage || raw.reactionMessage) return;
 
@@ -486,7 +610,6 @@ function recordForSnipe(msg) {
   if (snipeVault.size > 1600) snipeVault.delete(snipeVault.keys().next().value);
 }
 
-// Fallback decryptor for WhatsApp's May 2026 E2EE secretEncryptedMessage (MESSAGE_EDIT)
 function decryptSecretEdit(secEncMsg, vaultEntry, targetId, senderJid) {
   try {
     if (!vaultEntry?.secret || !secEncMsg?.encPayload || !secEncMsg?.encIv || !targetId || !senderJid) {
@@ -571,29 +694,25 @@ async function dispatchSnipeAlert(sock, { kind, chatJid, senderJid, pushName, or
   });
 
   const isEdit = kind === 'EDITED';
-  const lines = [
-    `CHAT   : ${chatLabel}`,
-    `FROM   : ${whoLine}`,
-    `TIME   : ${timeStr} IST`,
-  ];
-
   const cardParts = [
-    `╬═❖ ${isEdit ? '✏️' : '🗑️'} *𝗙𝗢𝗥𝗕𝟭𝗗* // \`SNIPE ${kind}\` ❖═╬`,
-    `> *${isEdit ? 'MESSAGE EDITED' : 'MESSAGE DELETED'}*  _LIVE INTERCEPT_`,
+    `${isEdit ? '✏️' : '🗑️'} *𝗙𝗢𝗥𝗕𝟭𝗗* ⟐ \`SNIPE ${kind}\``,
+    `▸ *${isEdit ? 'MESSAGE EDITED' : 'MESSAGE DELETED'}*  _INTERCEPT_`,
     '```',
-    ...lines,
+    `CHAT : ${chatLabel}`,
+    `FROM : ${whoLine}`,
+    `TIME : ${timeStr} IST`,
     '```',
-    `📌 *ORIGINAL:*`,
+    `┌─ *ORIGINAL*`,
     `> ${originalText.replace(/\n/g, '\n> ')}`,
   ];
 
   if (isEdit) {
-    cardParts.push(`🆕 *NEW:*`);
+    cardParts.push(`┌─ *NEW*`);
     cardParts.push(`> ${(newText || '[Empty]').replace(/\n/g, '\n> ')}`);
   }
 
-  if (cleanSender) cardParts.push(`▸ Suspect: ${jidTag(cleanSender)}`);
-  cardParts.push(`_█▓▒░ 👁️ FORB1D SNIPE ENGINE ░▒▓█_`);
+  if (cleanSender) cardParts.push(`╰▸ Suspect: ${jidTag(cleanSender)}`);
+  cardParts.push(`⟐ _FORB1D // SNIPE ENGINE_`);
 
   const alertText = cardParts.join('\n');
   const mentions = cleanSender ? [cleanSender] : [];
@@ -617,7 +736,6 @@ async function inspectSnipeEvent(sock, msg) {
     unwrapped?.protocolMessage ||
     null;
 
-  // 1) DELETE (REVOKE)
   if (pm && (pm.type === 0 || pm.type === 'REVOKE' || pm.type === proto.Message.ProtocolMessage.Type?.REVOKE)) {
     const targetId = pm.key?.id;
     if (!targetId || isBotSentId(targetId)) return;
@@ -640,7 +758,6 @@ async function inspectSnipeEvent(sock, msg) {
     return;
   }
 
-  // 2) STANDARD EDIT (protocolMessage.editedMessage)
   if (
     pm &&
     (pm.type === 14 ||
@@ -660,7 +777,6 @@ async function inspectSnipeEvent(sock, msg) {
       cached?.sender ||
       normalizeId(pm.key?.participant || msg.key.participantAlt || msg.key.participant || chatJid);
 
-    // Update vault so consecutive edits or edit-then-delete show the full chain
     snipeVault.set(targetId, {
       jid: chatJid,
       sender: senderJid,
@@ -681,7 +797,6 @@ async function inspectSnipeEvent(sock, msg) {
     return;
   }
 
-  // 3) MAY 2026 E2EE SECRET ENCRYPTED EDIT FALLBACK
   const secEnc = raw.secretEncryptedMessage || unwrapped?.secretEncryptedMessage;
   if (secEnc && (secEnc.secretEncType === 1 || secEnc.secretEncType === 'MESSAGE_EDIT')) {
     const targetId = secEnc.targetMessageKey?.id;
@@ -819,7 +934,6 @@ function handlePresenceUpdate(sock, update) {
     const state = info?.lastKnownPresence;
     if (!state) continue;
 
-    // 1) SHADOW MIRROR MODE: instantly copycat typing/recording/paused in this chat
     const chatMode = presenceModes.get(chatJid);
     if (chatMode?.mode === 'mirror' && isConnected && activeSock) {
       if (state === 'composing' || state === 'recording') {
@@ -829,7 +943,6 @@ function handlePresenceUpdate(sock, update) {
       }
     }
 
-    // 2) LIVE RADAR SPY: alert watcher when target comes online / starts typing / recording
     const radar = radarTargets.get(pBare);
     if (radar && (state === 'available' || state === 'composing' || state === 'recording')) {
       const now = Date.now();
@@ -861,7 +974,7 @@ function handlePresenceUpdate(sock, update) {
   }
 }
 
-// ---------------- PERSISTENT LOOP STORE (SURVIVES RECONNECTS & RESTARTS) ----------------
+// ---------------- PERSISTENT LOOP STORE ----------------
 async function initLoopsTable() {
   await dbQuery(`
     CREATE TABLE IF NOT EXISTS wa_loops (
@@ -1143,6 +1256,139 @@ async function restoreSavedLoops() {
   }
 }
 
+// ---------------- ONE-SHOT GROUP CREATOR WITH FULL FALLBACKS ----------------
+async function createGroupWithFallbacks(sock, sourceJid, isGroup, subject, rawTargets) {
+  const selfBare = normalizeId(sock?.user?.id).split('@')[0];
+  const selfLidBare = normalizeId(sock?.user?.lid).split('@')[0];
+
+  const resolvedTargets = [];
+  const seenBare = new Set();
+
+  for (const raw of rawTargets) {
+    const linked = await resolveAllIdsForTarget(sock, sourceJid, isGroup, raw);
+    const pn = linked.find((x) => x.endsWith('@s.whatsapp.net'));
+    const primary = pn || normalizeId(raw);
+    const bare = primary.split('@')[0];
+    if (!primary || !bare || bare === selfBare || bare === selfLidBare || seenBare.has(bare)) continue;
+    seenBare.add(bare);
+    resolvedTargets.push({ primary, all: linked });
+  }
+
+  if (!resolvedTargets.length) {
+    throw new Error('No valid target users found (tag @users, reply, or run in DM).');
+  }
+
+  const primaryList = resolvedTargets.map((t) => t.primary);
+  let created = null;
+  let usedFallback = false;
+  const failedTargets = [];
+
+  // Layer 1: Direct groupCreate with all resolved participants
+  try {
+    created = await withTimeout(sock.groupCreate(subject, primaryList), 15_000);
+  } catch (err) {
+    usedFallback = true;
+    // Layer 2: Isolate bad/privacy-locked JIDs — create with first accepted user, then add remaining one by one
+    let seedIndex = -1;
+    for (let i = 0; i < resolvedTargets.length; i++) {
+      const candidates = [resolvedTargets[i].primary, ...resolvedTargets[i].all.filter((x) => x !== resolvedTargets[i].primary)];
+      for (const jidTry of candidates) {
+        try {
+          created = await withTimeout(sock.groupCreate(subject, [jidTry]), 15_000);
+          seedIndex = i;
+          break;
+        } catch {}
+      }
+      if (created) break;
+      failedTargets.push(resolvedTargets[i].primary);
+    }
+
+    if (!created) {
+      // Layer 2b: Last-resort empty group create (supported on newer WA servers)
+      try {
+        created = await withTimeout(sock.groupCreate(subject, []), 15_000);
+      } catch (err2) {
+        throw new Error(err2?.message || err?.message || 'WhatsApp rejected groupCreate');
+      }
+    } else {
+      for (let i = 0; i < resolvedTargets.length; i++) {
+        if (i === seedIndex) continue;
+        const target = resolvedTargets[i];
+        try {
+          const res = await withTimeout(sock.groupParticipantsUpdate(created.id, [target.primary], 'add'), 10_000);
+          const status = String(res?.[0]?.status || '200');
+          if (status !== '200' && status !== '409') {
+            failedTargets.push(target.primary);
+          }
+        } catch {
+          failedTargets.push(target.primary);
+        }
+        await sleep(300);
+      }
+    }
+  }
+
+  // Verify who actually made it into the created group (catches silent 403 privacy drops)
+  const joinedBares = new Set();
+  const groupParticipants = created?.participants || [];
+  for (const p of groupParticipants) {
+    for (const id of [p.id, p.lid, p.phoneNumber]) {
+      const b = normalizeId(id).split('@')[0];
+      if (b) joinedBares.add(b);
+    }
+  }
+
+  if (joinedBares.size > 0) {
+    for (const t of resolvedTargets) {
+      const anyIn = t.all.some((id) => joinedBares.has(id.split('@')[0])) || joinedBares.has(t.primary.split('@')[0]);
+      if (!anyIn && !failedTargets.includes(t.primary)) {
+        failedTargets.push(t.primary);
+      }
+    }
+  }
+
+  // Layer 3: Pull invite link fallback (and DM anyone blocked by group privacy)
+  let inviteLink = '';
+  try {
+    const code = await withTimeout(sock.groupInviteCode(created.id), 8000);
+    if (code) inviteLink = `https://chat.whatsapp.com/${code}`;
+  } catch {}
+
+  let dmInvitesSent = 0;
+  if (inviteLink && failedTargets.length) {
+    for (const targetJid of failedTargets) {
+      const dmTarget = toPreferredDmJid(targetJid);
+      if (!dmTarget || dmTarget.endsWith('@g.us')) continue;
+      const inviteCard = hud('INVITE', 'GROUP ACCESS LINK', [
+        `GROUP : ${subject.slice(0, 26)}`,
+        `NOTE  : Direct add blocked by privacy`,
+      ], { icon: '🔗', sub: 'AUTO FALLBACK', footer: inviteLink });
+      const sent = await sendPanel(sock, dmTarget, null, inviteCard, [], { human: false });
+      if (sent) dmInvitesSent += 1;
+      await sleep(250);
+    }
+  }
+
+  // Drop clean welcome HUD inside the new GC
+  const welcomeCard = hud('GROUP', 'SECTOR ONLINE', [
+    `NAME    : ${subject.slice(0, 26)}`,
+    `ADDED   : ${Math.max(0, resolvedTargets.length - failedTargets.length)} / ${resolvedTargets.length}`,
+    `STATUS  : INITIALIZED`,
+  ], { icon: '◈', sub: 'CREATED BY FORB1D' });
+  await sendPanel(sock, created.id, null, welcomeCard, [], { human: false });
+
+  return {
+    groupJid: created.id,
+    subject,
+    totalRequested: resolvedTargets.length,
+    addedCount: Math.max(0, resolvedTargets.length - failedTargets.length),
+    failedTargets,
+    inviteLink,
+    dmInvitesSent,
+    usedFallback,
+  };
+}
+
 // ---------------- SINGLE-INIT RAM-FIRST POSTGRES AUTH STORE ----------------
 async function getOrInitAuthStore() {
   if (authStore) return authStore;
@@ -1397,12 +1643,28 @@ function extractQuotedText(ctx) {
   );
 }
 
-function getExplicitTargetJid(msg, chatJid, isGroup) {
+function getAllExplicitTargetJids(msg, chatJid, isGroup) {
   const ctx = extractContext(msg);
-  if (ctx?.mentionedJid?.length) return normalizeId(ctx.mentionedJid[0]);
-  if (ctx?.participant) return normalizeId(ctx.participant);
-  if (!isGroup) return normalizeId(chatJid);
-  return '';
+  const targets = [];
+  if (ctx?.mentionedJid?.length) {
+    for (const j of ctx.mentionedJid) {
+      const norm = normalizeId(j);
+      if (norm) targets.push(norm);
+    }
+  }
+  if (!targets.length && ctx?.participant) {
+    const norm = normalizeId(ctx.participant);
+    if (norm) targets.push(norm);
+  }
+  if (!targets.length && !isGroup) {
+    const norm = normalizeId(chatJid);
+    if (norm) targets.push(norm);
+  }
+  return [...new Set(targets)];
+}
+
+function getExplicitTargetJid(msg, chatJid, isGroup) {
+  return getAllExplicitTargetJids(msg, chatJid, isGroup)[0] || '';
 }
 
 function getTargetJid(msg, chatJid, sock, isGroup) {
@@ -1571,9 +1833,10 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
     learnFromMessage(msg);
     cacheMessage(msg.key.id, msg.message);
 
-    // Passive Snipe Pipeline: runs BEFORE auth checks so deletes/edits by ANY member are caught
+    // Passive Pipelines: run BEFORE auth checks so deletes/edits & auto-reacts work on ANY user
     void inspectSnipeEvent(sock, msg);
     recordForSnipe(msg);
+    checkAutoReact(sock, msg, upsertType);
 
     if (!markProcessed(msg.key.id)) return;
     if (isBotSentId(msg.key.id)) return;
@@ -1588,6 +1851,7 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
     const isOwner = Boolean(msg.key.fromMe);
     const isGranted = !isOwner && isGrantedSender(msg, jid, isGroup);
 
+    // Both Owner and Granted Users have full command clearance
     if (!isOwner && !isGranted) return;
 
     const body = extractText(msg).trim();
@@ -1613,22 +1877,6 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
       const lastAt = userCooldowns.get(actorKey) || 0;
       if (Date.now() - lastAt < GRANTED_COOLDOWN_MS) return;
       userCooldowns.set(actorKey, Date.now());
-    }
-
-    const OWNER_ONLY = new Set(['grant', 'revoke', 'ungrant', 'grants', 'del']);
-    if (OWNER_ONLY.has(cmd) && !isOwner) {
-      await sendPanel(
-        sock,
-        jid,
-        msg,
-        hud('LOCKED', 'ACCESS DENIED', [
-          `CMD    : ^${cmd}`,
-          `REASON : OWNER CLEARANCE ONLY`,
-        ], { icon: '⛔', sub: 'SECURITY GATE', strike: true }),
-        [],
-        { human: false, readKey }
-      );
-      return;
     }
 
     // ---------- PRIORITY INSTANT STOP COMMANDS ----------
@@ -1674,8 +1922,164 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
       return;
     }
 
+    // ---------- AUTO-REACT ENGINE (^autoreact, ^unautoreact, ^autoreacts) ----------
+    if (cmd === 'autoreact' || cmd === 'ar') {
+      const targets = getAllExplicitTargetJids(msg, jid, isGroup);
+      const stripped = args.replace(/@\S+/g, '').trim();
+      const emoji = extractFirstGrapheme(stripped);
+
+      if (!targets.length || !emoji) {
+        await sendPanel(sock, jid, msg, hud('REACT', 'AUTOREACT USAGE', [
+          '^autoreact @u1 @u2 <emoji>',
+          'Reply : ^autoreact 💀',
+          'In DM : ^autoreact 🔥',
+          'Stop  : ^unautoreact @u1 | all',
+        ], { icon: '⚡', sub: 'UNLIMITED TARGETS' }), [], { human: false, readKey });
+        return;
+      }
+
+      const displayTargets = [];
+      for (const t of targets) {
+        const linkedIds = await resolveAllIdsForTarget(sock, jid, isGroup, t);
+        await setAutoReactForIds(linkedIds, emoji, t);
+        displayTargets.push(toPreferredDmJid(t));
+      }
+
+      const uniqueDisplay = [...new Set(displayTargets)];
+      const tagPreview = uniqueDisplay.slice(0, 12).map((u) => jidTag(u)).join(' ');
+      const extra = uniqueDisplay.length > 12 ? ` +${uniqueDisplay.length - 12} more` : '';
+
+      await sendPanel(sock, jid, msg, hud('REACT', 'AUTOREACT ARMED', [
+        `EMOJI   : ${emoji}`,
+        `TARGETS : ${uniqueDisplay.length} USER(S)`,
+        `SCOPE   : ALL CHATS (PERSISTENT)`,
+        `STOP    : ^unautoreact @u | all`,
+      ], { icon: '⚡', sub: 'SUPABASE SAVED', footer: `${tagPreview}${extra}` }), uniqueDisplay, { human: false, readKey });
+
+    } else if (cmd === 'unautoreact' || cmd === 'unar') {
+      if (args.toLowerCase() === 'all') {
+        const count = await clearAllAutoReacts();
+        await sendPanel(sock, jid, msg, hud('REACT', 'ALL AUTOREACTS CLEARED', [
+          `REMOVED : ${count} LINKED ID(s)`,
+        ], { icon: '🛑', strike: true }), [], { human: false, readKey });
+        return;
+      }
+
+      const targets = getAllExplicitTargetJids(msg, jid, isGroup);
+      if (!targets.length) {
+        await sendPanel(sock, jid, msg, hud('REACT', 'USAGE', [
+          '^unautoreact @u1 @u2',
+          '^unautoreact all',
+        ], { icon: '⚡' }), [], { human: false, readKey });
+        return;
+      }
+
+      let removedTotal = 0;
+      const cleanedTags = [];
+      for (const t of targets) {
+        const linkedIds = await resolveAllIdsForTarget(sock, jid, isGroup, t);
+        removedTotal += await removeAutoReactForIds(linkedIds);
+        cleanedTags.push(toPreferredDmJid(t));
+      }
+
+      await sendPanel(sock, jid, msg, hud('REACT', 'AUTOREACT REMOVED', [
+        `STATUS  : ${removedTotal ? 'DISABLED' : 'NOT ON LIST'}`,
+        `TARGETS : ${cleanedTags.length} USER(S)`,
+      ], { icon: '🛑', strike: removedTotal > 0, footer: cleanedTags.slice(0, 10).map(jidTag).join(' ') }), cleanedTags, { human: false, readKey });
+
+    } else if (cmd === 'autoreacts' || cmd === 'ars') {
+      const entries = getUniqueAutoReactEntries();
+      if (!entries.length) {
+        await sendPanel(sock, jid, msg, hud('REACT', 'AUTOREACT ROSTER', [
+          'NONE ACTIVE',
+          'Run ^autoreact @user <emoji>',
+        ], { icon: '⚡' }), [], { readKey });
+        return;
+      }
+
+      const slice = entries.slice(0, 25);
+      const mentions = slice.map(([u]) => u);
+      const rows = slice.map(([u, e], i) => `│ \`${i + 1}.\` ${e} ➔ ${jidTag(u)}`).join('\n');
+      const card = [
+        `⚡ *𝗙𝗢𝗥𝗕𝟭𝗗* ⟐ \`AUTOREACT\``,
+        `▸ *ACTIVE TARGETS*  _(${entries.length} Total)_`,
+        `┌───────────────────`,
+        rows,
+        `└───────────────────`,
+        `⟐ _FORB1D // SUPABASE SAVED_`,
+      ].join('\n');
+      await sendPanel(sock, jid, msg, card, mentions, { readKey });
+
+    // ---------- ONE-SHOT GROUP CREATOR WITH FALLBACKS (^gccreate) ----------
+    } else if (cmd === 'gccreate' || cmd === 'mkgroup') {
+      const targets = getAllExplicitTargetJids(msg, jid, isGroup);
+      const rawName = args.replace(/@\S+/g, '').trim();
+      const subject = (rawName || 'FORB1D // HQ').slice(0, 100);
+
+      if (!targets.length) {
+        await sendPanel(sock, jid, msg, hud('GROUP', 'GCCREATE USAGE', [
+          '^gccreate <name> @u1 @u2 ...',
+          'Ex: ^gccreate Squad @u1 @u2',
+          'Reply or DM: ^gccreate <name>',
+        ], { icon: '◈', sub: 'WITH PRIVACY FALLBACKS' }), [], { human: false, readKey });
+        return;
+      }
+
+      const statusMsg = await sendPanel(
+        sock,
+        jid,
+        msg,
+        hud('GROUP', 'BUILDING SECTOR', [
+          `NAME    : ${subject.slice(0, 26)}`,
+          `TARGETS : ${targets.length} USER(S)`,
+          `STATUS  : INITIALIZING...`,
+        ], { icon: '◈', sub: 'FALLBACK ENGINE' }),
+        [],
+        { human: false, readKey }
+      );
+
+      try {
+        const res = await createGroupWithFallbacks(sock, jid, isGroup, subject, targets);
+        const lines = [
+          `NAME     : ${res.subject.slice(0, 26)}`,
+          `ADDED    : ${res.addedCount} / ${res.totalRequested}`,
+          `FALLBACK : ${res.usedFallback ? 'ISOLATION MODE USED' : 'DIRECT OK'}`,
+        ];
+        if (res.failedTargets.length) {
+          lines.push(`PRIVACY  : ${res.failedTargets.length} blocked direct add`);
+          lines.push(`DM SENT  : ${res.dmInvitesSent} invite link(s)`);
+        }
+
+        const footerParts = [];
+        if (res.inviteLink) footerParts.push(`Invite: ${res.inviteLink}`);
+        if (res.failedTargets.length) {
+          footerParts.push(`Invited: ${res.failedTargets.slice(0, 8).map(jidTag).join(' ')}`);
+        }
+
+        await editPanel(
+          activeSock,
+          jid,
+          statusMsg?.key,
+          hud('GROUP', 'GROUP CREATED', lines, {
+            icon: '✅',
+            sub: 'SECTOR READY',
+            footer: footerParts.join('\n╰▸ '),
+          }),
+          res.failedTargets
+        );
+      } catch (err) {
+        await editPanel(
+          activeSock,
+          jid,
+          statusMsg?.key,
+          hud('GROUP', 'CREATE FAILED', [
+            `REASON : ${String(err?.message || err).slice(0, 34)}`,
+          ], { icon: '⚠️', sub: 'ALL FALLBACKS EXHAUSTED', strike: true })
+        );
+      }
+
     // ---------- SNIPE WATCH ENGINE (^snipe, ^unsnipe, ^snipes) ----------
-    if (cmd === 'snipe') {
+    } else if (cmd === 'snipe') {
       await enableSnipeChat(jid);
       const recipients = await getSnipeRecipients(sock, jid);
       await sendPanel(sock, jid, msg, hud('SNIPE', 'WATCH ARMED', [
@@ -1880,36 +2284,40 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
         return;
       }
       const mentions = list.slice(0, 15).map((e) => e.targetJid);
-      const formatted = mentions.map((id, i) => `> \`${i + 1}.\` ${jidTag(id)}`).join('\n');
+      const formatted = mentions.map((id, i) => `│ \`${i + 1}.\` ${jidTag(id)}`).join('\n');
       const text = [
-        `╬═❖ 📡 *𝗙𝗢𝗥𝗕𝟭𝗗* // \`RADAR\` ❖═╬`,
-        `> *TRACKED TARGETS*  _(${list.length} Active)_`,
-        `━━━━━━━━━━━━━━━`,
+        `📡 *𝗙𝗢𝗥𝗕𝟭𝗗* ⟐ \`RADAR\``,
+        `▸ *TRACKED TARGETS*  _(${list.length} Active)_`,
+        `┌───────────────────`,
         formatted,
-        `━━━━━━━━━━━━━━━`,
-        `_█▓▒░ 👑 FORB1D SYSTEM ░▒▓█_`,
+        `└───────────────────`,
+        `⟐ _FORB1D // v7.0_`,
       ].join('\n');
       await sendPanel(sock, jid, msg, text, mentions, { readKey });
 
-    // ---------- ACCESS CONTROL (OWNER ONLY) ----------
+    // ---------- ACCESS CONTROL (OWNER + GRANTED) ----------
     } else if (cmd === 'grant') {
-      const target = getExplicitTargetJid(msg, jid, isGroup);
-      if (!target) {
+      const targets = getAllExplicitTargetJids(msg, jid, isGroup);
+      if (!targets.length) {
         await sendPanel(sock, jid, msg, hud('ACCESS', 'GRANT USAGE', [
-          '^grant @user (or reply)',
+          '^grant @u1 @u2 (or reply)',
           'In DM: just type ^grant',
-        ], { icon: '🔐' }));
+        ], { icon: '🔐' }), [], { readKey });
         return;
       }
-      const linkedIds = await resolveAllIdsForTarget(sock, jid, isGroup, target);
-      await addGrantIds(linkedIds);
-      const text = hud('ACCESS', 'CLEARANCE GRANTED', [
-        `STATUS : AUTHORIZED`,
+      let totalLinked = 0;
+      for (const target of targets) {
+        const linkedIds = await resolveAllIdsForTarget(sock, jid, isGroup, target);
+        await addGrantIds(linkedIds);
+        totalLinked += linkedIds.length;
+      }
+      const text = hud('ACCESS', 'FULL CLEARANCE GRANTED', [
+        `USERS  : ${targets.length} OPERATOR(S)`,
         `SCOPE  : ALL ^ COMMANDS + SNIPE DM`,
-        `LINKED : ${linkedIds.length} ID(s) (GC + DM)`,
+        `LINKED : ${totalLinked} ID(s) (GC + DM)`,
         `REVOKE : ^revoke @user`,
-      ], { icon: '🔓', sub: 'OPERATOR PROMOTED', footer: `Operator: ${jidTag(target)}` });
-      await sendPanel(sock, jid, msg, text, [target]);
+      ], { icon: '🔓', sub: 'OPERATOR PROMOTED', footer: targets.slice(0, 10).map(jidTag).join(' ') });
+      await sendPanel(sock, jid, msg, text, targets, { readKey });
 
     } else if (cmd === 'revoke' || cmd === 'ungrant') {
       if (args.toLowerCase() === 'all') {
@@ -1917,40 +2325,43 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
         await sendPanel(sock, jid, msg, hud('ACCESS', 'ALL GRANTS WIPED', [
           `REMOVED : ${cleared} ID(s)`,
           `MODE    : OWNER ONLY`,
-        ], { icon: '🔒', sub: 'LOCKDOWN', strike: true }));
+        ], { icon: '🔒', sub: 'LOCKDOWN', strike: true }), [], { readKey });
         return;
       }
-      const target = getExplicitTargetJid(msg, jid, isGroup);
-      if (!target) {
+      const targets = getAllExplicitTargetJids(msg, jid, isGroup);
+      if (!targets.length) {
         await sendPanel(sock, jid, msg, hud('ACCESS', 'REVOKE USAGE', [
-          '^revoke @user (or reply)',
+          '^revoke @u1 @u2 (or reply)',
           '^revoke all   (wipe all)',
-        ], { icon: '🔒' }));
+        ], { icon: '🔒' }), [], { readKey });
         return;
       }
-      const linkedIds = await resolveAllIdsForTarget(sock, jid, isGroup, target);
-      const removed = await removeGrantIds(linkedIds);
+      let removed = 0;
+      for (const target of targets) {
+        const linkedIds = await resolveAllIdsForTarget(sock, jid, isGroup, target);
+        removed += await removeGrantIds(linkedIds);
+      }
       const text = hud('ACCESS', 'CLEARANCE REVOKED', [
         `STATUS : ${removed ? 'REMOVED' : 'NOT ON LIST'}`,
-      ], { icon: '🔒', sub: 'ACCESS TERMINATED', strike: Boolean(removed), footer: `Target: ${jidTag(target)}` });
-      await sendPanel(sock, jid, msg, text, [target]);
+      ], { icon: '🔒', sub: 'ACCESS TERMINATED', strike: Boolean(removed), footer: targets.slice(0, 10).map(jidTag).join(' ') });
+      await sendPanel(sock, jid, msg, text, targets, { readKey });
 
     } else if (cmd === 'grants') {
       const list = [...grantedUsers];
       if (!list.length) {
-        await sendPanel(sock, jid, msg, hud('ACCESS', 'OPERATOR ROSTER', ['NONE — OWNER ONLY MODE'], { icon: '🔐' }));
+        await sendPanel(sock, jid, msg, hud('ACCESS', 'OPERATOR ROSTER', ['NONE — OWNER ONLY MODE'], { icon: '🔐' }), [], { readKey });
         return;
       }
-      const formatted = list.slice(0, 20).map((id, i) => `> \`${i + 1}.\` ${jidTag(id)}`).join('\n');
+      const formatted = list.slice(0, 20).map((id, i) => `│ \`${i + 1}.\` ${jidTag(id)}`).join('\n');
       const text = [
-        `╬═❖ 🔐 *𝗙𝗢𝗥𝗕𝟭𝗗* // \`ACCESS\` ❖═╬`,
-        `> *GRANTED OPERATORS*  _(${list.length} IDs)_`,
-        `━━━━━━━━━━━━━━━`,
+        `🔐 *𝗙𝗢𝗥𝗕𝟭𝗗* ⟐ \`ACCESS\``,
+        `▸ *GRANTED OPERATORS*  _(${list.length} IDs)_`,
+        `┌───────────────────`,
         formatted,
-        `━━━━━━━━━━━━━━━`,
-        `_█▓▒░ 👑 FORB1D SYSTEM ░▒▓█_`,
+        `└───────────────────`,
+        `⟐ _FORB1D // FULL CLEARANCE_`,
       ].join('\n');
-      await sendPanel(sock, jid, msg, text, list.slice(0, 20));
+      await sendPanel(sock, jid, msg, text, list.slice(0, 20), { readKey });
 
     // ---------- CORE ----------
     } else if (cmd === 'panel' || cmd === 'help') {
@@ -1962,7 +2373,7 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
         sock,
         jid,
         msg,
-        `╬═❖ ⚡ *𝗙𝗢𝗥𝗕𝟭𝗗* // \`PING\` ❖═╬\n> _MEASURING LIVE WS RTT..._`,
+        `⚡ *𝗙𝗢𝗥𝗕𝟭𝗗* ⟐ \`PING\`\n▸ _Measuring live WS RTT..._`,
         [],
         { human: false }
       );
@@ -1973,8 +2384,8 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
         `WS RTT : ${rtt} ms`,
         `SIGNAL : ${bar(sigPct, 8)}`,
         `TIER   : ${rating}`,
-        `ENGINE : v6.0 SNIPE+PRESENCE`,
-      ], { icon: '⚡', sub: `${chatType} • ${roleLabel}` });
+        `ENGINE : v7.0 ZERO-LEAK`,
+      ], { icon: '⚡', sub: `${chatType} · ${roleLabel}` });
       await editPanel(sock, jid, sent?.key, text);
 
     } else if (cmd === 'alive') {
@@ -1982,15 +2393,16 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
       const rssMb = (mem.rss / 1024 / 1024).toFixed(1);
       const heapMb = (mem.heapUsed / 1024 / 1024).toFixed(1);
       const text = hud('CORE', 'SYSTEM ONLINE', [
-        `STATUS : ACTIVE (v6.0)`,
+        `STATUS : ACTIVE (v7.0)`,
         `AUTH   : SINGLE-INIT RAM + PG`,
         `SNIPE  : ${snipeChats.size} chat(s) | ${snipeVault.size} cached`,
+        `REACT  : ${getUniqueAutoReactEntries().length} user(s) armed`,
         `PRES   : ${presenceModes.size} chat / ${globalPresenceMode || 'off'} | R:${radarTargets.size}`,
         `LOOPS  : CS(${csLoops.size}) RS(${rsLoops.size}) GC(${gcncLoops.size})`,
         `RECON  : ${totalReconnects} auto-healed`,
         `MEM    : ${rssMb}MB RSS / ${heapMb}MB HEAP`,
         `UPTIME : ${formatUptime(Date.now() - startTime)}`,
-      ], { icon: '👑', sub: 'RAILWAY 24/7 NODE' });
+      ], { icon: '◈', sub: 'RAILWAY 24/7 NODE' });
       await sendPanel(sock, jid, msg, text, [], { human: false, readKey });
 
     } else if (cmd === 'uptime') {
@@ -2105,9 +2517,9 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
       );
       await sleep(750);
       const finalCard = [
-        `╬═❖ ⚡ *𝗙𝗢𝗥𝗕𝟭𝗗* // \`BROADCAST\` ❖═╬`,
+        `⚡ *𝗙𝗢𝗥𝗕𝟭𝗗* ⟐ \`BROADCAST\``,
         `> *${clean}*`,
-        `_█▓▒░ 👑 FORB1D SYSTEM ░▒▓█_`,
+        `⟐ _FORB1D // v7.0_`,
       ].join('\n');
       await editPanel(activeSock, jid, sent?.key, finalCard);
 
@@ -2148,14 +2560,14 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
         .map((ch, i) => (i % 2 ? ch.toUpperCase() : ch.toLowerCase()))
         .join('');
       const card = [
-        `╬═❖ 🎭 *𝗙𝗢𝗥𝗕𝟭𝗗* // \`MOCK\` ❖═╬`,
+        `🎭 *𝗙𝗢𝗥𝗕𝟭𝗗* ⟐ \`MOCK\``,
         `> *${mocked}*`,
-        `_█▓▒░ 👑 FORB1D SYSTEM ░▒▓█_`,
+        `⟐ _FORB1D // v7.0_`,
       ].join('\n');
       await sendPanel(sock, jid, msg, card, [], { human: humanFun, readKey });
 
     } else if (cmd === 'react') {
-      const emoji = args.split(/\s+/)[0] || '🔥';
+      const emoji = extractFirstGrapheme(args) || '🔥';
       if (!ctx?.stanzaId) {
         await sendPanel(sock, jid, msg, hud('REACT', 'USAGE', ['Reply to any msg: ^react 🔥'], { icon: '🔥' }), [], { readKey });
         return;
@@ -2272,14 +2684,14 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
       }
       const meta = await getGroupMeta(sock, jid);
       const adminJids = meta.participants.filter((p) => p.admin).map((p) => p.id);
-      const list = adminJids.map((id, i) => `> \`${i + 1}.\` ${jidTag(id)}`).join('\n');
+      const list = adminJids.map((id, i) => `│ \`${i + 1}.\` ${jidTag(id)}`).join('\n');
       const text = [
-        `╬═❖ 🛡️ *𝗙𝗢𝗥𝗕𝟭𝗗* // \`ADMINS\` ❖═╬`,
-        `> *COMMAND ROSTER*  _(${adminJids.length} Active)_`,
-        `━━━━━━━━━━━━━━━`,
-        list || '> _None_',
-        `━━━━━━━━━━━━━━━`,
-        `_█▓▒░ 👑 FORB1D SYSTEM ░▒▓█_`,
+        `🛡️ *𝗙𝗢𝗥𝗕𝟭𝗗* ⟐ \`ADMINS\``,
+        `▸ *COMMAND ROSTER*  _(${adminJids.length} Active)_`,
+        `┌───────────────────`,
+        list || '│ _None_',
+        `└───────────────────`,
+        `⟐ _FORB1D // v7.0_`,
       ].join('\n');
       await sendPanel(sock, jid, msg, text, adminJids, { readKey });
 
@@ -2331,7 +2743,7 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
       const sent = await withTimeout(
         sock.sendMessage(jid, {
           poll: {
-            name: `⚡ 𝗙𝗢𝗥𝗕𝟭𝗗 // ${question}`,
+            name: `◈ 𝗙𝗢𝗥𝗕𝟭𝗗 // ${question}`,
             values: options.slice(0, 12),
             selectableCount: 1,
           },
@@ -2367,10 +2779,12 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
 
     } else if (cmd === 'info') {
       const target = getTargetJid(msg, jid, sock, isGroup);
+      const arEntry = autoReactMap.get(target) || autoReactMap.get(toPreferredDmJid(target));
       const text = hud('INTEL', 'TARGET DOSSIER', [
         `CHAT   : ${chatType}`,
         `ID     : ${target.split('@')[0]}`,
         `GRANT  : ${grantedUsers.has(target) ? 'AUTHORIZED' : 'STANDARD'}`,
+        `REACT  : ${arEntry ? arEntry.emoji : 'NONE'}`,
         `MSG ID : ${(ctx?.stanzaId || msg.key.id || '').slice(0, 16)}`,
       ], { icon: '🪪', sub: 'USER METADATA', footer: `User: ${jidTag(target)}` });
       await sendPanel(sock, jid, msg, text, [target], { readKey });
@@ -2402,7 +2816,7 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
 
     } else if (cmd === 'del') {
       if (!ctx?.stanzaId) {
-        await sendPanel(sock, jid, msg, hud('DEL', 'USAGE', ['Reply to your msg with ^del'], { icon: '🗑️' }));
+        await sendPanel(sock, jid, msg, hud('DEL', 'USAGE', ['Reply to a bot msg with ^del'], { icon: '🗑️' }), [], { readKey });
         return;
       }
       await sock.sendMessage(jid, {
@@ -2452,6 +2866,7 @@ async function startBot() {
   try {
     await initGrantsTable();
     await initSnipeTable();
+    await initAutoReactTable();
     await initLoopsTable();
     const store = await getOrInitAuthStore();
 
@@ -2505,7 +2920,6 @@ async function startBot() {
       handlePresenceUpdate(sock, update);
     });
 
-    // Catch deletes/edits routed through messages.update in addition to messages.upsert
     sock.ev.on('messages.update', (updates) => {
       if (gen !== socketGeneration || isShuttingDown) return;
       for (const { key, update } of updates) {
@@ -2558,7 +2972,7 @@ async function startBot() {
         isConnected = true;
         reconnectReadyAt = Date.now() + 4000;
         if (wasReconnect) totalReconnects += 1;
-        console.log(`FORB1D // SYSTEM PANEL v6.0 SNIPE+PRESENCE online${wasReconnect ? ` (auto-resumed #${totalReconnects})` : ''}.`);
+        console.log(`FORB1D // SYSTEM PANEL v7.0 online${wasReconnect ? ` (auto-resumed #${totalReconnects})` : ''}.`);
         void restoreSavedLoops();
         void resubscribePresenceWatchers(sock);
       }
