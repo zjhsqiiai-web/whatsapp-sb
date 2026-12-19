@@ -33,11 +33,13 @@ const startTime = Date.now();
 const botSentIds = new Map();        // id -> expiresAt
 const recentBotPayloads = new Map(); // fingerprint -> expiresAt
 const processedIds = new Map();      // id -> expiresAt
+const autoReactedIds = new Map();    // id -> expiresAt
 const userCooldowns = new Map();     // actorKey -> lastAt
 const msgCache = new Map();          // id -> { msg, ts }
 const snipeVault = new Map();        // id -> { jid, sender, pushName, text, secret, ts }
 const snipeAlerted = new Map();      // dedupKey -> expiresAt
 const lidToPn = new Map();           // lidJid -> pnJid (@s.whatsapp.net)
+const pnToLid = new Map();           // pnJid -> lidJid (@lid)
 const groupCache = new Map();        // jid -> { meta, ts }
 const retryMap = new Map();          // key -> { val, ts }
 
@@ -149,6 +151,18 @@ function extractFirstGrapheme(str) {
   return [...clean][0] || '';
 }
 
+function extractEmojiFromArgs(args) {
+  const cleaned = (args || '')
+    .replace(/@\S+/g, ' ')
+    .replace(/\b(?:me|self|bot)\b/gi, ' ')
+    .replace(/\b\d{10,15}\b/g, ' ')
+    .trim();
+  if (!cleaned) return '';
+  const tokens = cleaned.split(/\s+/).filter(Boolean);
+  const candidate = tokens[tokens.length - 1] || '';
+  return extractFirstGrapheme(candidate);
+}
+
 function hasActiveLoops() {
   return csLoops.size > 0 || rsLoops.size > 0 || gcncLoops.size > 0;
 }
@@ -168,6 +182,7 @@ const sweeperInterval = setInterval(() => {
   for (const [k, exp] of botSentIds) { if (now >= exp) botSentIds.delete(k); }
   for (const [k, exp] of recentBotPayloads) { if (now >= exp) recentBotPayloads.delete(k); }
   for (const [k, exp] of processedIds) { if (now >= exp) processedIds.delete(k); }
+  for (const [k, exp] of autoReactedIds) { if (now >= exp) autoReactedIds.delete(k); }
   for (const [k, exp] of snipeAlerted) { if (now >= exp) snipeAlerted.delete(k); }
 
   pruneMapByTtl(userCooldowns, now, 400, (ts) => ts, 60_000);
@@ -176,6 +191,7 @@ const sweeperInterval = setInterval(() => {
   pruneMapByTtl(groupCache, now, 200, (e) => e.ts, 5 * 60_000);
   pruneMapByTtl(retryMap, now, 500, (e) => e.ts, 10 * 60_000);
   while (lidToPn.size > 1000) lidToPn.delete(lidToPn.keys().next().value);
+  while (pnToLid.size > 1000) pnToLid.delete(pnToLid.keys().next().value);
 }, 60_000);
 
 // Watchdog: recovers automatically if a socket ever stalls silently
@@ -187,75 +203,66 @@ const watchdogInterval = setInterval(() => {
   }
 }, 30_000);
 
-// ---------------- CLEAN MINIMALIST HUD & SHOWCASE ENGINE ----------------
+// ---------------- OPTION 5: CLEAN EMBED ENGINE ----------------
 function bar(pct, size = 10) {
   const clamped = Math.max(0, Math.min(100, pct));
   const filled = Math.round((clamped / 100) * size);
   return `${'█'.repeat(filled)}${'░'.repeat(size - filled)} ${clamped}%`;
 }
 
+function formatEmbedLine(line) {
+  const idx = line.indexOf(':');
+  if (idx > 0 && idx <= 12 && !line.startsWith('^') && !line.startsWith('http')) {
+    const key = line.slice(0, idx).trim();
+    const val = line.slice(idx + 1).trim();
+    if (key && val) return `> \`${key}\` · ${val}`;
+  }
+  return `> ${line}`;
+}
+
 function hud(tag, title, lines, opts = {}) {
   const {
-    icon = '◈',
-    sub = 'SYSTEM',
+    icon = '⚡',
+    sub = '',
     footer = '',
-    badge = 'FORB1D // v7.0',
     strike = false,
   } = opts;
 
   const heading = strike ? `~*${title}*~` : `*${title}*`;
+  const titleLine = sub ? `> ${heading} · _${sub}_` : `> ${heading}`;
   const out = [
-    `${icon} *𝗙𝗢𝗥𝗕𝟭𝗗* ⟐ \`${tag}\``,
-    `▸ ${heading}  _${sub}_`,
-    '```',
-    ...lines,
-    '```',
+    `${icon} *𝗙𝗢𝗥𝗕𝟭𝗗* · \`${tag}\``,
+    titleLine,
+    ...lines.map(formatEmbedLine),
   ];
-  if (footer) out.push(`╰▸ ${footer}`);
-  out.push(`⟐ _${badge}_`);
+  if (footer) out.push(`> _— ${footer}_`);
   return out.join('\n');
 }
 
 function buildCommandShowcase(chatType, roleLabel) {
   return [
-    `◈ *𝗙𝗢𝗥𝗕𝟭𝗗 // 𝗖𝗢𝗠𝗠𝗔𝗡𝗗 𝗛𝗨𝗕* ◈`,
-    `▸ \`v7.0\` · \`${chatType}\` · \`${roleLabel}\``,
+    `👑 *𝗙𝗢𝗥𝗕𝟭𝗗* · \`v7.5\``,
+    `> \`${chatType}\` · \`${roleLabel}\` · \`ONLINE\``,
     ``,
-    `┌─ *CORE*`,
-    `│ \`^panel\`  \`^ping\`  \`^alive\``,
-    `└ \`^uptime\`  \`^info\`  \`^del\``,
+    `⚡ *Core*`,
+    `\`^panel\` \`^ping\` \`^alive\` \`^uptime\` \`^info\` \`^del\``,
     ``,
-    `┌─ *INTERCEPT & RADAR* _(DM Alerts)_`,
-    `│ \`^snipe\`  \`^unsnipe\`  \`^snipes\``,
-    `└ \`^radar\`  \`^unradar\`  \`^radars\``,
+    `👁️ *Intercept*`,
+    `\`^snipe\` \`^unsnipe\` \`^snipes\` \`^radar\` \`^unradar\` \`^radars\``,
     ``,
-    `┌─ *AUTO-REACT* _(Unlimited Users)_`,
-    `│ \`^autoreact @u1 @u2 <emoji>\``,
-    `└ \`^unautoreact\`  \`^autoreacts\``,
+    `🎯 *Auto-React*`,
+    `\`^autoreact @u|me <emoji>\` \`^unautoreact\` \`^autoreacts\``,
     ``,
-    `┌─ *PRESENCE*  _(\`^p <mode>\`)_`,
-    `│ \`typing\` · \`rec\` · \`glitch\` · \`mirror\``,
-    `│ \`fake <sec> [rec]\` · \`online\` · \`ghost\``,
-    `└ \`off\` · \`alloff\``,
+    `👻 *Presence* _(\`^p\`)_`,
+    `\`typing\` \`rec\` \`glitch\` \`mirror\` \`fake\` \`online\` \`ghost\` \`off\``,
     ``,
-    `┌─ *GROUP OPS*`,
-    `│ \`^gccreate [name] @u1 @u2\``,
-    `│ \`^gcinfo\`  \`^admins\`  \`^poll\``,
-    `└ \`^who\`  \`^ship\``,
+    `🛡️ *Groups & Loops*`,
+    `\`^gccreate\` \`^gcinfo\` \`^admins\` \`^poll\` \`^who\` \`^ship\``,
+    `\`^cs\` \`^rs\` \`^gcnc\` \`^uncs\` \`^unrs\` \`^ungcnc\` \`^stopall\``,
     ``,
-    `┌─ *LOOPS* _(Auto-Resume)_`,
-    `│ \`^cs\` ➔ \`^uncs\`   \`^rs\` ➔ \`^unrs\``,
-    `└ \`^gcnc\` ➔ \`^ungcnc\`  \`^stopall\``,
-    ``,
-    `┌─ *FUN & UTILS*`,
-    `│ \`^vibe\`  \`^judge\`  \`^rate\`  \`^hack\``,
-    `│ \`^type\`  \`^8ball\`  \`^coin\`  \`^roll\``,
-    `└ \`^mock\`  \`^react\`  \`^calc\`  \`^timer\``,
-    ``,
-    `┌─ *ACCESS* _(Full Clearance)_`,
-    `└ \`^grant\`  \`^revoke\`  \`^grants\``,
-    ``,
-    `⟐ _FORB1D // ZERO-LEAK ENGINE_`,
+    `🎭 *Fun & Access*`,
+    `\`^vibe\` \`^judge\` \`^rate\` \`^hack\` \`^type\` \`^8ball\` \`^coin\` \`^roll\` \`^mock\` \`^react\` \`^calc\` \`^timer\``,
+    `\`^grant\` \`^revoke\` \`^grants\``,
   ].join('\n');
 }
 
@@ -290,8 +297,13 @@ function learnIdentityPair(idA, idB) {
   const a = normalizeId(idA);
   const b = normalizeId(idB);
   if (!a || !b || a === b) return;
-  if (a.endsWith('@lid') && b.endsWith('@s.whatsapp.net')) lidToPn.set(a, b);
-  else if (b.endsWith('@lid') && a.endsWith('@s.whatsapp.net')) lidToPn.set(b, a);
+  if (a.endsWith('@lid') && b.endsWith('@s.whatsapp.net')) {
+    lidToPn.set(a, b);
+    pnToLid.set(b, a);
+  } else if (b.endsWith('@lid') && a.endsWith('@s.whatsapp.net')) {
+    lidToPn.set(b, a);
+    pnToLid.set(a, b);
+  }
 }
 
 function learnFromGroupMeta(meta) {
@@ -300,7 +312,10 @@ function learnFromGroupMeta(meta) {
     const ids = [p.id, p.lid, p.phoneNumber].map(normalizeId).filter(Boolean);
     const pn = ids.find((x) => x.endsWith('@s.whatsapp.net'));
     const lid = ids.find((x) => x.endsWith('@lid'));
-    if (pn && lid) lidToPn.set(lid, pn);
+    if (pn && lid) {
+      lidToPn.set(lid, pn);
+      pnToLid.set(pn, lid);
+    }
   }
 }
 
@@ -315,6 +330,32 @@ function toPreferredDmJid(jid) {
   if (!norm) return '';
   if (norm.endsWith('@lid') && lidToPn.has(norm)) return lidToPn.get(norm);
   return norm;
+}
+
+function getSelfIds(sock) {
+  const raw = [
+    sock?.user?.id,
+    sock?.user?.lid,
+    PHONE_NUMBER ? `${PHONE_NUMBER}@s.whatsapp.net` : '',
+  ];
+  const ids = new Set(raw.map(normalizeId).filter(Boolean));
+  for (const id of [...ids]) {
+    if (id.endsWith('@lid') && lidToPn.has(id)) ids.add(lidToPn.get(id));
+    if (id.endsWith('@s.whatsapp.net') && pnToLid.has(id)) ids.add(pnToLid.get(id));
+  }
+  return [...ids];
+}
+
+function expandKnownIds(ids) {
+  const set = new Set();
+  for (const raw of ids) {
+    const norm = normalizeId(raw);
+    if (!norm) continue;
+    set.add(norm);
+    if (norm.endsWith('@lid') && lidToPn.has(norm)) set.add(lidToPn.get(norm));
+    if (norm.endsWith('@s.whatsapp.net') && pnToLid.has(norm)) set.add(pnToLid.get(norm));
+  }
+  return [...set];
 }
 
 async function initGrantsTable() {
@@ -335,12 +376,11 @@ async function initGrantsTable() {
 }
 
 async function addGrantIds(ids) {
-  const unique = [...new Set(ids.map(normalizeId).filter(Boolean))];
+  const unique = expandKnownIds(ids);
   if (!unique.length) return [];
   const pn = unique.find((x) => x.endsWith('@s.whatsapp.net'));
-  for (const id of unique) {
-    if (pn && id.endsWith('@lid')) lidToPn.set(id, pn);
-  }
+  const lid = unique.find((x) => x.endsWith('@lid'));
+  if (pn && lid) learnIdentityPair(pn, lid);
   const now = Date.now();
   for (const id of unique) {
     grantedUsers.add(id);
@@ -354,7 +394,7 @@ async function addGrantIds(ids) {
 }
 
 async function removeGrantIds(ids) {
-  const unique = [...new Set(ids.map(normalizeId).filter(Boolean))];
+  const unique = expandKnownIds(ids);
   if (!unique.length) return 0;
   let removed = 0;
   for (const id of unique) {
@@ -375,12 +415,14 @@ function getSenderIds(msg, jid, isGroup) {
   const raw = isGroup
     ? [msg.key.participant, msg.key.participantAlt, msg.participant]
     : [jid, msg.key.remoteJidAlt];
-  return [...new Set(raw.map(normalizeId).filter(Boolean))];
+  return expandKnownIds(raw);
 }
 
 function getActualSenderIds(sock, msg, jid, isGroup) {
   if (msg.key.fromMe) {
-    return [...new Set([sock?.user?.id, sock?.user?.lid].map(normalizeId).filter(Boolean))];
+    const self = getSelfIds(sock);
+    const extra = isGroup ? [msg.key.participant, msg.key.participantAlt] : [];
+    return expandKnownIds([...self, ...extra]);
   }
   return getSenderIds(msg, jid, isGroup);
 }
@@ -391,25 +433,31 @@ function isGrantedSender(msg, jid, isGroup) {
 
 async function resolveAllIdsForTarget(sock, jid, isGroup, targetJid) {
   const norm = normalizeId(targetJid);
-  const found = new Set(norm ? [norm] : []);
-  if (norm.endsWith('@lid') && lidToPn.has(norm)) found.add(lidToPn.get(norm));
-  if (!isGroup || !norm) return [...found];
+  const found = new Set(expandKnownIds([norm]));
 
-  try {
-    const meta = await getGroupMeta(sock, jid);
-    const bare = norm.split('@')[0];
-    for (const p of meta.participants || []) {
-      const candidates = [p.id, p.lid, p.phoneNumber].map(normalizeId).filter(Boolean);
-      if (candidates.some((c) => c === norm || c.split('@')[0] === bare)) {
-        for (const c of candidates) found.add(c);
+  // If targeting self/bot, include all self identities
+  const selfIds = getSelfIds(sock);
+  const targetBare = norm.split('@')[0];
+  if (selfIds.some((s) => s === norm || s.split('@')[0] === targetBare)) {
+    for (const s of selfIds) found.add(s);
+  }
+
+  if (isGroup && norm) {
+    try {
+      const meta = await getGroupMeta(sock, jid);
+      for (const p of meta.participants || []) {
+        const candidates = [p.id, p.lid, p.phoneNumber].map(normalizeId).filter(Boolean);
+        if (candidates.some((c) => c === norm || c.split('@')[0] === targetBare)) {
+          for (const c of candidates) found.add(c);
+        }
       }
-    }
-  } catch {}
+    } catch {}
+  }
 
-  return [...found];
+  return expandKnownIds([...found]);
 }
 
-// ---------------- AUTO-REACT ENGINE (POSTGRES PERSISTED, UNLIMITED USERS) ----------------
+// ---------------- AUTO-REACT ENGINE (1 USER, MULTI-USER, OR BOT/SELF) ----------------
 async function initAutoReactTable() {
   if (autoReactLoaded) return;
   await dbQuery(`
@@ -433,9 +481,17 @@ async function initAutoReactTable() {
 }
 
 async function setAutoReactForIds(ids, emoji, displayJid) {
-  const unique = [...new Set(ids.map(normalizeId).filter(Boolean))];
-  const preferred = toPreferredDmJid(displayJid) || unique[0];
+  const unique = expandKnownIds(ids);
+  const preferred =
+    unique.find((x) => x.endsWith('@s.whatsapp.net')) ||
+    toPreferredDmJid(displayJid) ||
+    unique[0];
   if (!unique.length || !emoji) return [];
+
+  const pn = unique.find((x) => x.endsWith('@s.whatsapp.net'));
+  const lid = unique.find((x) => x.endsWith('@lid'));
+  if (pn && lid) learnIdentityPair(pn, lid);
+
   const now = Date.now();
   for (const id of unique) {
     autoReactMap.set(id, { emoji, displayJid: preferred });
@@ -453,13 +509,26 @@ async function setAutoReactForIds(ids, emoji, displayJid) {
 }
 
 async function removeAutoReactForIds(ids) {
-  const unique = [...new Set(ids.map(normalizeId).filter(Boolean))];
+  const unique = expandKnownIds(ids);
   if (!unique.length) return 0;
+
+  // Also clear any entries sharing the same displayJid so stale LID/PN pairs don't linger
+  const targetBares = new Set(unique.map((u) => u.split('@')[0]));
+  const toDelete = new Set(unique);
+  for (const [k, v] of autoReactMap) {
+    if (targetBares.has(k.split('@')[0]) || targetBares.has(v.displayJid.split('@')[0])) {
+      toDelete.add(k);
+    }
+  }
+
+  const delList = [...toDelete];
   let removed = 0;
-  for (const id of unique) {
+  for (const id of delList) {
     if (autoReactMap.delete(id)) removed++;
   }
-  await dbQuery('DELETE FROM wa_autoreact WHERE user_id = ANY($1::text[])', [unique]);
+  if (delList.length) {
+    await dbQuery('DELETE FROM wa_autoreact WHERE user_id = ANY($1::text[])', [delList]);
+  }
   return removed;
 }
 
@@ -476,15 +545,48 @@ function getUniqueAutoReactEntries() {
     const key = toPreferredDmJid(entry.displayJid);
     if (key && !byDisplay.has(key)) byDisplay.set(key, entry.emoji);
   }
-  return [...byDisplay.entries()]; // [[displayJid, emoji], ...]
+  return [...byDisplay.entries()];
+}
+
+function findAutoReactEmojiForIds(ids) {
+  if (!autoReactMap.size) return '';
+  const expanded = expandKnownIds(ids);
+  for (const id of expanded) {
+    const direct = autoReactMap.get(id);
+    if (direct?.emoji) return direct.emoji;
+  }
+  const bares = new Set(expanded.map((id) => id.split('@')[0]).filter(Boolean));
+  for (const [storedId, entry] of autoReactMap) {
+    if (bares.has(storedId.split('@')[0])) return entry.emoji;
+  }
+  return '';
+}
+
+function markAutoReacted(id) {
+  if (!id) return false;
+  const now = Date.now();
+  const exp = autoReactedIds.get(id);
+  if (exp && now < exp) return false;
+  autoReactedIds.set(id, now + 90_000);
+  if (autoReactedIds.size > 1000) autoReactedIds.delete(autoReactedIds.keys().next().value);
+  return true;
+}
+
+function maybeAutoReactBotSent(sock, jid, sent) {
+  if (!autoReactMap.size || !sent?.key?.id || !jid || !sock) return;
+  const emoji = findAutoReactEmojiForIds(getSelfIds(sock));
+  if (!emoji) return;
+  if (!markAutoReacted(sent.key.id)) return;
+  void sock.sendMessage(jid, {
+    react: { text: emoji, key: sent.key },
+  }).catch(() => {});
 }
 
 function checkAutoReact(sock, msg, upsertType) {
   if (!autoReactMap.size || !msg?.key?.id || !msg?.message) return;
-  if (isBotSentId(msg.key.id)) return;
   if (upsertType === 'append') {
     const msgMs = extractTimestampMs(msg);
-    if (!msgMs || msgMs < startTime - 3000 || Date.now() - msgMs > 20_000) return;
+    if (!msgMs || msgMs < startTime - 5000 || Date.now() - msgMs > 60_000) return;
   }
 
   const raw = msg.message;
@@ -495,16 +597,10 @@ function checkAutoReact(sock, msg, upsertType) {
   const isGroup = jid.endsWith('@g.us');
 
   const senderIds = getActualSenderIds(sock, msg, jid, isGroup);
-  let matchedEmoji = null;
-
-  for (const id of senderIds) {
-    const hit = autoReactMap.get(id) || autoReactMap.get(toPreferredDmJid(id));
-    if (hit?.emoji) {
-      matchedEmoji = hit.emoji;
-      break;
-    }
-  }
+  const matchedEmoji = findAutoReactEmojiForIds(senderIds);
   if (!matchedEmoji) return;
+
+  if (!markAutoReacted(msg.key.id)) return;
 
   void sock.sendMessage(jid, {
     react: { text: matchedEmoji, key: msg.key },
@@ -672,11 +768,11 @@ async function dispatchSnipeAlert(sock, { kind, chatJid, senderJid, pushName, or
   const recipients = await getSnipeRecipients(sock, chatJid);
   if (!recipients.length) return;
 
-  let chatLabel = 'DIRECT MESSAGE';
+  let chatLabel = 'Direct Message';
   if (chatJid.endsWith('@g.us')) {
     try {
       const meta = await getGroupMeta(sock, chatJid);
-      chatLabel = (meta.subject || 'GROUP CHAT').slice(0, 28);
+      chatLabel = (meta.subject || 'Group Chat').slice(0, 28);
     } catch {
       chatLabel = chatJid.split('@')[0];
     }
@@ -685,7 +781,7 @@ async function dispatchSnipeAlert(sock, { kind, chatJid, senderJid, pushName, or
   }
 
   const cleanSender = toPreferredDmJid(senderJid);
-  const whoLine = pushName ? `${pushName} (${cleanSender.split('@')[0]})` : cleanSender.split('@')[0] || 'Unknown';
+  const whoLabel = pushName ? `${pushName} (${jidTag(cleanSender)})` : (cleanSender ? jidTag(cleanSender) : 'Unknown');
   const timeStr = new Date().toLocaleTimeString('en-IN', {
     timeZone: 'Asia/Kolkata',
     hour: '2-digit',
@@ -695,30 +791,22 @@ async function dispatchSnipeAlert(sock, { kind, chatJid, senderJid, pushName, or
 
   const isEdit = kind === 'EDITED';
   const cardParts = [
-    `${isEdit ? '✏️' : '🗑️'} *𝗙𝗢𝗥𝗕𝟭𝗗* ⟐ \`SNIPE ${kind}\``,
-    `▸ *${isEdit ? 'MESSAGE EDITED' : 'MESSAGE DELETED'}*  _INTERCEPT_`,
-    '```',
-    `CHAT : ${chatLabel}`,
-    `FROM : ${whoLine}`,
-    `TIME : ${timeStr} IST`,
-    '```',
-    `┌─ *ORIGINAL*`,
-    `> ${originalText.replace(/\n/g, '\n> ')}`,
+    `👁️ *𝗙𝗢𝗥𝗕𝟭𝗗* · \`SNIPE ${kind}\``,
+    `> *${isEdit ? 'Edited' : 'Deleted'} in ${chatLabel}*`,
+    `> \`OLD\` · ${originalText.replace(/\n/g, '\n> ')}`,
   ];
 
   if (isEdit) {
-    cardParts.push(`┌─ *NEW*`);
-    cardParts.push(`> ${(newText || '[Empty]').replace(/\n/g, '\n> ')}`);
+    cardParts.push(`> \`NEW\` · ${(newText || '[Empty]').replace(/\n/g, '\n> ')}`);
   }
 
-  if (cleanSender) cardParts.push(`╰▸ Suspect: ${jidTag(cleanSender)}`);
-  cardParts.push(`⟐ _FORB1D // SNIPE ENGINE_`);
+  cardParts.push(`> _— ${whoLabel} · ${timeStr} IST_`);
 
   const alertText = cardParts.join('\n');
   const mentions = cleanSender ? [cleanSender] : [];
 
   for (const dmJid of recipients) {
-    await sendPanel(sock, dmJid, null, alertText, mentions, { human: false });
+    await sendPanel(sock, dmJid, null, alertText, mentions, { human: false, skipAutoReact: true });
     await sleep(180);
   }
 }
@@ -924,12 +1012,12 @@ async function resubscribePresenceWatchers(sock) {
 function handlePresenceUpdate(sock, update) {
   if (!update?.id || !update?.presences) return;
   const chatJid = normalizeId(update.id);
-  const selfBare = normalizeId(sock?.user?.id).split('@')[0];
+  const selfBares = new Set(getSelfIds(sock).map((id) => id.split('@')[0]));
 
   for (const [rawParticipant, info] of Object.entries(update.presences)) {
     const pJid = normalizeId(rawParticipant);
     const pBare = pJid.split('@')[0];
-    if (!pBare || pBare === selfBare) continue;
+    if (!pBare || selfBares.has(pBare)) continue;
 
     const state = info?.lastKnownPresence;
     if (!state) continue;
@@ -951,9 +1039,9 @@ function handlePresenceUpdate(sock, update) {
       radar.lastAlertByState.set(state, now);
 
       const labelMap = {
-        available: 'CAME ONLINE 🟢',
-        composing: 'STARTED TYPING ⌨️',
-        recording: 'RECORDING VOICE 🎙️',
+        available: 'Came Online 🟢',
+        composing: 'Started Typing ⌨️',
+        recording: 'Recording Voice 🎙️',
       };
       const timeStr = new Date().toLocaleTimeString('en-IN', {
         timeZone: 'Asia/Kolkata',
@@ -961,15 +1049,15 @@ function handlePresenceUpdate(sock, update) {
         minute: '2-digit',
         second: '2-digit',
       });
-      const where = chatJid.endsWith('@g.us') ? 'IN GROUP' : 'IN DM';
+      const where = chatJid.endsWith('@g.us') ? 'In Group' : 'In DM';
       const targetDm = toPreferredDmJid(radar.targetJid);
-      const alertCard = hud('RADAR', 'LIVE PRESENCE HIT', [
-        `STATUS : ${labelMap[state]}`,
-        `SCOPE  : ${where}`,
-        `TIME   : ${timeStr} IST`,
-      ], { icon: '📡', sub: 'TARGET ACTIVITY', footer: `Target: ${jidTag(targetDm)}` });
+      const alertCard = hud('RADAR', 'Live Presence Hit', [
+        `STATUS: ${labelMap[state]}`,
+        `SCOPE: ${where}`,
+        `TIME: ${timeStr} IST`,
+      ], { icon: '📡', footer: jidTag(targetDm) });
 
-      void sendPanel(sock, radar.notifyJid, null, alertCard, [targetDm], { human: false });
+      void sendPanel(sock, radar.notifyJid, null, alertCard, [targetDm], { human: false, skipAutoReact: true });
     }
   }
 }
@@ -1147,8 +1235,8 @@ function startPriorityLoop({ map, type, jid, delayMs, label, runTick }) {
         state.inFlight = false;
         stopLoopFromMap(map, type, jid, true);
         if (isConnected && activeSock) {
-          await sendPanel(activeSock, jid, null, hud('ALERT', `${label} AUTO-STOPPED`, [
-            `REASON : ${errMsg.slice(0, 32) || '5 consecutive errors'}`,
+          await sendPanel(activeSock, jid, null, hud('ALERT', `${label} Auto-Stopped`, [
+            `REASON: ${errMsg.slice(0, 32) || '5 consecutive errors'}`,
           ], { icon: '⚠️', strike: true }), [], { human: false });
         }
         return;
@@ -1258,8 +1346,7 @@ async function restoreSavedLoops() {
 
 // ---------------- ONE-SHOT GROUP CREATOR WITH FULL FALLBACKS ----------------
 async function createGroupWithFallbacks(sock, sourceJid, isGroup, subject, rawTargets) {
-  const selfBare = normalizeId(sock?.user?.id).split('@')[0];
-  const selfLidBare = normalizeId(sock?.user?.lid).split('@')[0];
+  const selfBares = new Set(getSelfIds(sock).map((id) => id.split('@')[0]));
 
   const resolvedTargets = [];
   const seenBare = new Set();
@@ -1269,7 +1356,7 @@ async function createGroupWithFallbacks(sock, sourceJid, isGroup, subject, rawTa
     const pn = linked.find((x) => x.endsWith('@s.whatsapp.net'));
     const primary = pn || normalizeId(raw);
     const bare = primary.split('@')[0];
-    if (!primary || !bare || bare === selfBare || bare === selfLidBare || seenBare.has(bare)) continue;
+    if (!primary || !bare || selfBares.has(bare) || seenBare.has(bare)) continue;
     seenBare.add(bare);
     resolvedTargets.push({ primary, all: linked });
   }
@@ -1304,7 +1391,7 @@ async function createGroupWithFallbacks(sock, sourceJid, isGroup, subject, rawTa
     }
 
     if (!created) {
-      // Layer 2b: Last-resort empty group create (supported on newer WA servers)
+      // Layer 2b: Last-resort empty group create
       try {
         created = await withTimeout(sock.groupCreate(subject, []), 15_000);
       } catch (err2) {
@@ -1330,8 +1417,7 @@ async function createGroupWithFallbacks(sock, sourceJid, isGroup, subject, rawTa
 
   // Verify who actually made it into the created group (catches silent 403 privacy drops)
   const joinedBares = new Set();
-  const groupParticipants = created?.participants || [];
-  for (const p of groupParticipants) {
+  for (const p of created?.participants || []) {
     for (const id of [p.id, p.lid, p.phoneNumber]) {
       const b = normalizeId(id).split('@')[0];
       if (b) joinedBares.add(b);
@@ -1359,22 +1445,21 @@ async function createGroupWithFallbacks(sock, sourceJid, isGroup, subject, rawTa
     for (const targetJid of failedTargets) {
       const dmTarget = toPreferredDmJid(targetJid);
       if (!dmTarget || dmTarget.endsWith('@g.us')) continue;
-      const inviteCard = hud('INVITE', 'GROUP ACCESS LINK', [
-        `GROUP : ${subject.slice(0, 26)}`,
-        `NOTE  : Direct add blocked by privacy`,
-      ], { icon: '🔗', sub: 'AUTO FALLBACK', footer: inviteLink });
-      const sent = await sendPanel(sock, dmTarget, null, inviteCard, [], { human: false });
+      const inviteCard = hud('INVITE', 'Group Access Link', [
+        `GROUP: ${subject.slice(0, 26)}`,
+        `NOTE: Direct add blocked by privacy`,
+        `LINK: ${inviteLink}`,
+      ], { icon: '🔗', sub: 'Auto Fallback' });
+      const sent = await sendPanel(sock, dmTarget, null, inviteCard, [], { human: false, skipAutoReact: true });
       if (sent) dmInvitesSent += 1;
       await sleep(250);
     }
   }
 
-  // Drop clean welcome HUD inside the new GC
-  const welcomeCard = hud('GROUP', 'SECTOR ONLINE', [
-    `NAME    : ${subject.slice(0, 26)}`,
-    `ADDED   : ${Math.max(0, resolvedTargets.length - failedTargets.length)} / ${resolvedTargets.length}`,
-    `STATUS  : INITIALIZED`,
-  ], { icon: '◈', sub: 'CREATED BY FORB1D' });
+  const welcomeCard = hud('GROUP', 'Sector Online', [
+    `NAME: ${subject.slice(0, 26)}`,
+    `ADDED: ${Math.max(0, resolvedTargets.length - failedTargets.length)} / ${resolvedTargets.length}`,
+  ], { icon: '🛡️', sub: 'Created by FORB1D' });
   await sendPanel(sock, created.id, null, welcomeCard, [], { human: false });
 
   return {
@@ -1643,28 +1728,44 @@ function extractQuotedText(ctx) {
   );
 }
 
-function getAllExplicitTargetJids(msg, chatJid, isGroup) {
+function getAllExplicitTargetJids(msg, chatJid, isGroup, args = '', sock = null) {
   const ctx = extractContext(msg);
   const targets = [];
+
   if (ctx?.mentionedJid?.length) {
     for (const j of ctx.mentionedJid) {
       const norm = normalizeId(j);
       if (norm) targets.push(norm);
     }
   }
+
+  // Support explicit self/bot targeting ("me", "self", "bot")
+  if (sock && /\b(?:me|self|bot)\b/i.test(args || '')) {
+    const selfPrimary = normalizeId(sock.user?.id) || (PHONE_NUMBER ? `${PHONE_NUMBER}@s.whatsapp.net` : '');
+    if (selfPrimary) targets.push(selfPrimary);
+  }
+
+  // Support raw phone numbers typed in args (10–15 digits)
+  const rawNums = (args || '').match(/\b\d{10,15}\b/g);
+  if (rawNums) {
+    for (const num of rawNums) targets.push(`${num}@s.whatsapp.net`);
+  }
+
   if (!targets.length && ctx?.participant) {
     const norm = normalizeId(ctx.participant);
     if (norm) targets.push(norm);
   }
+
   if (!targets.length && !isGroup) {
     const norm = normalizeId(chatJid);
     if (norm) targets.push(norm);
   }
+
   return [...new Set(targets)];
 }
 
-function getExplicitTargetJid(msg, chatJid, isGroup) {
-  return getAllExplicitTargetJids(msg, chatJid, isGroup)[0] || '';
+function getExplicitTargetJid(msg, chatJid, isGroup, args = '', sock = null) {
+  return getAllExplicitTargetJids(msg, chatJid, isGroup, args, sock)[0] || '';
 }
 
 function getTargetJid(msg, chatJid, sock, isGroup) {
@@ -1699,7 +1800,7 @@ async function sendPanel(sock, jid, quoted, text, mentions = [], opts = {}) {
   const liveSock = sock || activeSock;
   if (!liveSock) return null;
 
-  const { human = false, readKey = null } = opts;
+  const { human = false, readKey = null, skipAutoReact = false } = opts;
   const cleanMentions = [...new Set(mentions.map(normalizeId).filter(Boolean))];
   const payload = cleanMentions.length ? { text, mentions: cleanMentions } : { text };
 
@@ -1728,6 +1829,7 @@ async function sendPanel(sock, jid, quoted, text, mentions = [], opts = {}) {
   }
 
   trackSent(sent);
+  if (!skipAutoReact) maybeAutoReactBotSent(liveSock, jid, sent);
   return sent;
 }
 
@@ -1781,13 +1883,13 @@ const VERDICTS = [
 ];
 
 const EIGHT_BALL = [
-  'LOCKED IN — 100% YES.',
-  'SIGNALS POINT TO YES.',
-  'ODDS FAVOR IT. PROCEED.',
-  'SIGNAL UNCLEAR — ASK LATER.',
-  'LOW PROBABILITY. PASS.',
-  'HARD NO. ABORT MISSION.',
-  'FORB1D ENGINE: ABSOLUTELY NOT.',
+  'Locked in — 100% yes.',
+  'Signals point to yes.',
+  'Odds favor it. Proceed.',
+  'Signal unclear — ask later.',
+  'Low probability. Pass.',
+  'Hard no. Abort mission.',
+  'FORB1D Engine: absolutely not.',
 ];
 
 // ---------------- SYNC 0ms PRE-PASS FOR KILL SWITCHES ----------------
@@ -1851,7 +1953,7 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
     const isOwner = Boolean(msg.key.fromMe);
     const isGranted = !isOwner && isGrantedSender(msg, jid, isGroup);
 
-    // Both Owner and Granted Users have full command clearance
+    // Full command clearance for Owner + Granted operators
     if (!isOwner && !isGranted) return;
 
     const body = extractText(msg).trim();
@@ -1882,29 +1984,29 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
     // ---------- PRIORITY INSTANT STOP COMMANDS ----------
     if (cmd === 'uncs') {
       const stopped = preKilled ? preKilled.cs : stopCsLoop(jid, true);
-      await sendPanel(sock, jid, msg, hud('LOOPS', 'CS LOOP HALTED', [
-        `STATUS : ${stopped ? 'STOPPED IMMEDIATELY' : 'NO ACTIVE LOOP'}`,
-      ], { icon: '🛑', sub: '0ms KILL SWITCH', strike: stopped }), [], { human: false, readKey });
+      await sendPanel(sock, jid, msg, hud('LOOPS', 'CS Loop Halted', [
+        `STATUS: ${stopped ? 'Stopped immediately' : 'No active loop'}`,
+      ], { icon: '🛑', sub: '0ms Kill', strike: stopped }), [], { human: false, readKey });
       return;
     }
 
     if (cmd === 'unrs') {
       const stopped = preKilled ? preKilled.rs : stopRsLoop(jid, true);
-      await sendPanel(sock, jid, msg, hud('LOOPS', 'RS LOOP HALTED', [
-        `STATUS : ${stopped ? 'STOPPED IMMEDIATELY' : 'NO ACTIVE LOOP'}`,
-      ], { icon: '🛑', sub: '0ms KILL SWITCH', strike: stopped }), [], { human: false, readKey });
+      await sendPanel(sock, jid, msg, hud('LOOPS', 'RS Loop Halted', [
+        `STATUS: ${stopped ? 'Stopped immediately' : 'No active loop'}`,
+      ], { icon: '🛑', sub: '0ms Kill', strike: stopped }), [], { human: false, readKey });
       return;
     }
 
     if (cmd === 'ungcnc') {
       if (!isGroup) {
-        await sendPanel(sock, jid, msg, hud('GROUP', 'GROUP ONLY', ['Run ^ungcnc inside a GC.'], { icon: '🛡️' }), [], { human: false, readKey });
+        await sendPanel(sock, jid, msg, hud('GROUP', 'Group Only', ['Run `^ungcnc` inside a GC.'], { icon: '🛡️' }), [], { human: false, readKey });
         return;
       }
       const stopped = preKilled ? preKilled.gcnc : stopGcncLoop(jid, true);
-      await sendPanel(sock, jid, msg, hud('LOOPS', 'GCNC HALTED', [
-        `STATUS : ${stopped ? 'STOPPED IMMEDIATELY' : 'NO ACTIVE LOOP'}`,
-      ], { icon: '🛑', sub: '0ms KILL SWITCH', strike: stopped }), [], { human: false, readKey });
+      await sendPanel(sock, jid, msg, hud('LOOPS', 'GCNC Halted', [
+        `STATUS: ${stopped ? 'Stopped immediately' : 'No active loop'}`,
+      ], { icon: '🛑', sub: '0ms Kill', strike: stopped }), [], { human: false, readKey });
       return;
     }
 
@@ -1913,64 +2015,65 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
       const s2 = preKilled ? preKilled.rs : stopRsLoop(jid, true);
       const s3 = preKilled ? preKilled.gcnc : stopGcncLoop(jid, true);
       const s4 = preKilled ? preKilled.pres : stopChatPresence(jid, true);
-      await sendPanel(sock, jid, msg, hud('LOOPS', 'ALL ENGINES HALTED', [
-        `CS   : ${s1 ? 'STOPPED' : 'IDLE'}`,
-        `RS   : ${s2 ? 'STOPPED' : 'IDLE'}`,
-        `GCNC : ${s3 ? 'STOPPED' : 'IDLE'}`,
-        `PRES : ${s4 ? 'STOPPED' : 'IDLE'}`,
-      ], { icon: '🛑', sub: '0ms MASTER KILL', strike: s1 || s2 || s3 || s4 }), [], { human: false, readKey });
+      await sendPanel(sock, jid, msg, hud('LOOPS', 'All Engines Halted', [
+        `CS: ${s1 ? 'Stopped' : 'Idle'}`,
+        `RS: ${s2 ? 'Stopped' : 'Idle'}`,
+        `GCNC: ${s3 ? 'Stopped' : 'Idle'}`,
+        `PRES: ${s4 ? 'Stopped' : 'Idle'}`,
+      ], { icon: '🛑', sub: '0ms Master Kill', strike: s1 || s2 || s3 || s4 }), [], { human: false, readKey });
       return;
     }
 
     // ---------- AUTO-REACT ENGINE (^autoreact, ^unautoreact, ^autoreacts) ----------
     if (cmd === 'autoreact' || cmd === 'ar') {
-      const targets = getAllExplicitTargetJids(msg, jid, isGroup);
-      const stripped = args.replace(/@\S+/g, '').trim();
-      const emoji = extractFirstGrapheme(stripped);
+      const targets = getAllExplicitTargetJids(msg, jid, isGroup, args, sock);
+      const emoji = extractEmojiFromArgs(args);
 
       if (!targets.length || !emoji) {
-        await sendPanel(sock, jid, msg, hud('REACT', 'AUTOREACT USAGE', [
-          '^autoreact @u1 @u2 <emoji>',
-          'Reply : ^autoreact 💀',
-          'In DM : ^autoreact 🔥',
-          'Stop  : ^unautoreact @u1 | all',
-        ], { icon: '⚡', sub: 'UNLIMITED TARGETS' }), [], { human: false, readKey });
+        await sendPanel(sock, jid, msg, hud('AUTOREACT', 'Usage', [
+          `TAG: \`^autoreact @u1 @u2 💀\``,
+          `SELF: \`^autoreact me 🔥\` (or \`bot\`)`,
+          `REPLY: \`^autoreact 💀\` (or in DM)`,
+          `STOP: \`^unautoreact @u | me | all\``,
+        ], { icon: '🎯' }), [], { human: false, readKey });
         return;
       }
 
       const displayTargets = [];
       for (const t of targets) {
         const linkedIds = await resolveAllIdsForTarget(sock, jid, isGroup, t);
-        await setAutoReactForIds(linkedIds, emoji, t);
-        displayTargets.push(toPreferredDmJid(t));
+        const saved = await setAutoReactForIds(linkedIds, emoji, t);
+        const preferred = saved.find((x) => x.endsWith('@s.whatsapp.net')) || toPreferredDmJid(t);
+        displayTargets.push(preferred);
       }
 
       const uniqueDisplay = [...new Set(displayTargets)];
       const tagPreview = uniqueDisplay.slice(0, 12).map((u) => jidTag(u)).join(' ');
       const extra = uniqueDisplay.length > 12 ? ` +${uniqueDisplay.length - 12} more` : '';
 
-      await sendPanel(sock, jid, msg, hud('REACT', 'AUTOREACT ARMED', [
-        `EMOJI   : ${emoji}`,
-        `TARGETS : ${uniqueDisplay.length} USER(S)`,
-        `SCOPE   : ALL CHATS (PERSISTENT)`,
-        `STOP    : ^unautoreact @u | all`,
-      ], { icon: '⚡', sub: 'SUPABASE SAVED', footer: `${tagPreview}${extra}` }), uniqueDisplay, { human: false, readKey });
+      await sendPanel(sock, jid, msg, hud('AUTOREACT', 'Auto-React Armed', [
+        `EMOJI: ${emoji}`,
+        `TARGETS: ${uniqueDisplay.length} user(s)`,
+        `SCOPE: All chats (Supabase saved)`,
+        `STOP: \`^unautoreact @u | all\``,
+      ], { icon: '🎯', footer: `${tagPreview}${extra}` }), uniqueDisplay, { human: false, readKey });
 
     } else if (cmd === 'unautoreact' || cmd === 'unar') {
       if (args.toLowerCase() === 'all') {
         const count = await clearAllAutoReacts();
-        await sendPanel(sock, jid, msg, hud('REACT', 'ALL AUTOREACTS CLEARED', [
-          `REMOVED : ${count} LINKED ID(s)`,
-        ], { icon: '🛑', strike: true }), [], { human: false, readKey });
+        await sendPanel(sock, jid, msg, hud('AUTOREACT', 'All Rules Cleared', [
+          `REMOVED: ${count} linked ID(s)`,
+        ], { icon: '🛑', strike: true }), [], { human: false, readKey, skipAutoReact: true });
         return;
       }
 
-      const targets = getAllExplicitTargetJids(msg, jid, isGroup);
+      const targets = getAllExplicitTargetJids(msg, jid, isGroup, args, sock);
       if (!targets.length) {
-        await sendPanel(sock, jid, msg, hud('REACT', 'USAGE', [
-          '^unautoreact @u1 @u2',
-          '^unautoreact all',
-        ], { icon: '⚡' }), [], { human: false, readKey });
+        await sendPanel(sock, jid, msg, hud('AUTOREACT', 'Remove Usage', [
+          `USER: \`^unautoreact @u1 @u2\``,
+          `SELF: \`^unautoreact me\``,
+          `ALL: \`^unautoreact all\``,
+        ], { icon: '🎯' }), [], { human: false, readKey });
         return;
       }
 
@@ -1982,46 +2085,42 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
         cleanedTags.push(toPreferredDmJid(t));
       }
 
-      await sendPanel(sock, jid, msg, hud('REACT', 'AUTOREACT REMOVED', [
-        `STATUS  : ${removedTotal ? 'DISABLED' : 'NOT ON LIST'}`,
-        `TARGETS : ${cleanedTags.length} USER(S)`,
-      ], { icon: '🛑', strike: removedTotal > 0, footer: cleanedTags.slice(0, 10).map(jidTag).join(' ') }), cleanedTags, { human: false, readKey });
+      await sendPanel(sock, jid, msg, hud('AUTOREACT', 'Rule Removed', [
+        `STATUS: ${removedTotal ? 'Disabled' : 'Not on list'}`,
+        `TARGETS: ${cleanedTags.length} user(s)`,
+      ], { icon: '🛑', strike: removedTotal > 0, footer: cleanedTags.slice(0, 10).map(jidTag).join(' ') }), cleanedTags, { human: false, readKey, skipAutoReact: true });
 
     } else if (cmd === 'autoreacts' || cmd === 'ars') {
       const entries = getUniqueAutoReactEntries();
       if (!entries.length) {
-        await sendPanel(sock, jid, msg, hud('REACT', 'AUTOREACT ROSTER', [
-          'NONE ACTIVE',
-          'Run ^autoreact @user <emoji>',
-        ], { icon: '⚡' }), [], { readKey });
+        await sendPanel(sock, jid, msg, hud('AUTOREACT', 'Active Roster', [
+          'None active — run `^autoreact @u|me <emoji>`',
+        ], { icon: '🎯' }), [], { readKey });
         return;
       }
 
       const slice = entries.slice(0, 25);
       const mentions = slice.map(([u]) => u);
-      const rows = slice.map(([u, e], i) => `│ \`${i + 1}.\` ${e} ➔ ${jidTag(u)}`).join('\n');
+      const rows = slice.map(([u, e], i) => `> \`${i + 1}.\` ${e} · ${jidTag(u)}`).join('\n');
       const card = [
-        `⚡ *𝗙𝗢𝗥𝗕𝟭𝗗* ⟐ \`AUTOREACT\``,
-        `▸ *ACTIVE TARGETS*  _(${entries.length} Total)_`,
-        `┌───────────────────`,
+        `🎯 *𝗙𝗢𝗥𝗕𝟭𝗗* · \`AUTOREACT\``,
+        `> *Active Targets* · _${entries.length} Total_`,
         rows,
-        `└───────────────────`,
-        `⟐ _FORB1D // SUPABASE SAVED_`,
       ].join('\n');
       await sendPanel(sock, jid, msg, card, mentions, { readKey });
 
     // ---------- ONE-SHOT GROUP CREATOR WITH FALLBACKS (^gccreate) ----------
     } else if (cmd === 'gccreate' || cmd === 'mkgroup') {
-      const targets = getAllExplicitTargetJids(msg, jid, isGroup);
-      const rawName = args.replace(/@\S+/g, '').trim();
+      const targets = getAllExplicitTargetJids(msg, jid, isGroup, args, sock);
+      const rawName = args.replace(/@\S+/g, '').replace(/\b\d{10,15}\b/g, '').trim();
       const subject = (rawName || 'FORB1D // HQ').slice(0, 100);
 
       if (!targets.length) {
-        await sendPanel(sock, jid, msg, hud('GROUP', 'GCCREATE USAGE', [
-          '^gccreate <name> @u1 @u2 ...',
-          'Ex: ^gccreate Squad @u1 @u2',
-          'Reply or DM: ^gccreate <name>',
-        ], { icon: '◈', sub: 'WITH PRIVACY FALLBACKS' }), [], { human: false, readKey });
+        await sendPanel(sock, jid, msg, hud('GROUP', 'Create Usage', [
+          `SYNTAX: \`^gccreate <name> @u1 @u2\``,
+          `EX: \`^gccreate Squad @u1 @u2\``,
+          `NOTE: Works via tag, reply, or DM`,
+        ], { icon: '🛡️', sub: '3-Layer Fallbacks' }), [], { human: false, readKey });
         return;
       }
 
@@ -2029,11 +2128,11 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
         sock,
         jid,
         msg,
-        hud('GROUP', 'BUILDING SECTOR', [
-          `NAME    : ${subject.slice(0, 26)}`,
-          `TARGETS : ${targets.length} USER(S)`,
-          `STATUS  : INITIALIZING...`,
-        ], { icon: '◈', sub: 'FALLBACK ENGINE' }),
+        hud('GROUP', 'Building Group', [
+          `NAME: ${subject.slice(0, 26)}`,
+          `TARGETS: ${targets.length} user(s)`,
+          `STATUS: Initializing...`,
+        ], { icon: '🛡️' }),
         [],
         { human: false, readKey }
       );
@@ -2041,29 +2140,28 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
       try {
         const res = await createGroupWithFallbacks(sock, jid, isGroup, subject, targets);
         const lines = [
-          `NAME     : ${res.subject.slice(0, 26)}`,
-          `ADDED    : ${res.addedCount} / ${res.totalRequested}`,
-          `FALLBACK : ${res.usedFallback ? 'ISOLATION MODE USED' : 'DIRECT OK'}`,
+          `NAME: ${res.subject.slice(0, 26)}`,
+          `ADDED: ${res.addedCount} / ${res.totalRequested}`,
+          `MODE: ${res.usedFallback ? 'Isolation fallback' : 'Direct OK'}`,
         ];
         if (res.failedTargets.length) {
-          lines.push(`PRIVACY  : ${res.failedTargets.length} blocked direct add`);
-          lines.push(`DM SENT  : ${res.dmInvitesSent} invite link(s)`);
+          lines.push(`PRIVACY: ${res.failedTargets.length} blocked direct add`);
+          lines.push(`DM INVITE: Sent to ${res.dmInvitesSent} user(s)`);
         }
+        if (res.inviteLink) lines.push(`LINK: ${res.inviteLink}`);
 
-        const footerParts = [];
-        if (res.inviteLink) footerParts.push(`Invite: ${res.inviteLink}`);
-        if (res.failedTargets.length) {
-          footerParts.push(`Invited: ${res.failedTargets.slice(0, 8).map(jidTag).join(' ')}`);
-        }
+        const footer = res.failedTargets.length
+          ? `Invited: ${res.failedTargets.slice(0, 8).map(jidTag).join(' ')}`
+          : '';
 
         await editPanel(
           activeSock,
           jid,
           statusMsg?.key,
-          hud('GROUP', 'GROUP CREATED', lines, {
+          hud('GROUP', 'Group Created', lines, {
             icon: '✅',
-            sub: 'SECTOR READY',
-            footer: footerParts.join('\n╰▸ '),
+            sub: 'Ready',
+            footer,
           }),
           res.failedTargets
         );
@@ -2072,9 +2170,9 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
           activeSock,
           jid,
           statusMsg?.key,
-          hud('GROUP', 'CREATE FAILED', [
-            `REASON : ${String(err?.message || err).slice(0, 34)}`,
-          ], { icon: '⚠️', sub: 'ALL FALLBACKS EXHAUSTED', strike: true })
+          hud('GROUP', 'Create Failed', [
+            `REASON: ${String(err?.message || err).slice(0, 38)}`,
+          ], { icon: '⚠️', sub: 'Fallbacks Exhausted', strike: true })
         );
       }
 
@@ -2082,23 +2180,25 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
     } else if (cmd === 'snipe') {
       await enableSnipeChat(jid);
       const recipients = await getSnipeRecipients(sock, jid);
-      await sendPanel(sock, jid, msg, hud('SNIPE', 'WATCH ARMED', [
-        `CHAT   : ${chatType} (PERSISTENT)`,
-        `EVENTS : DELETES + EDITS`,
-        `ALERT  : DM TO ${recipients.length} OPERATOR(S)`,
-        `STOP   : ^unsnipe`,
-      ], { icon: '👁️', sub: 'LIVE INTERCEPT ACTIVE' }), [], { human: false, readKey });
+      await sendPanel(sock, jid, msg, hud('SNIPE', 'Watch Armed', [
+        `CHAT: ${chatType} (Persistent)`,
+        `EVENTS: Deletes + Edits`,
+        `ALERT: DM to ${recipients.length} operator(s)`,
+        `STOP: \`^unsnipe\``,
+      ], { icon: '👁️', sub: 'Live Intercept' }), [], { human: false, readKey });
 
     } else if (cmd === 'unsnipe') {
       const existed = await disableSnipeChat(jid);
-      await sendPanel(sock, jid, msg, hud('SNIPE', 'WATCH DISABLED', [
-        `STATUS : ${existed ? 'DISARMED FOR THIS CHAT' : 'NOT ACTIVE HERE'}`,
-      ], { icon: '👁️', sub: 'INTERCEPT OFF', strike: existed }), [], { human: false, readKey });
+      await sendPanel(sock, jid, msg, hud('SNIPE', 'Watch Disabled', [
+        `STATUS: ${existed ? 'Disarmed for this chat' : 'Not active here'}`,
+      ], { icon: '👁️', strike: existed }), [], { human: false, readKey });
 
     } else if (cmd === 'snipes') {
       const list = [...snipeChats];
       if (!list.length) {
-        await sendPanel(sock, jid, msg, hud('SNIPE', 'WATCH ROSTER', ['NO CHATS ARMED', 'Run ^snipe in any GC/DM'], { icon: '👁️' }), [], { readKey });
+        await sendPanel(sock, jid, msg, hud('SNIPE', 'Watch Roster', [
+          'No chats armed — run `^snipe` in any GC/DM',
+        ], { icon: '👁️' }), [], { readKey });
         return;
       }
       const rows = [];
@@ -2106,11 +2206,11 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
         const cJid = list[i];
         let name = cJid.split('@')[0];
         if (cJid.endsWith('@g.us')) {
-          try { name = (await getGroupMeta(sock, cJid)).subject.slice(0, 22); } catch {}
+          try { name = (await getGroupMeta(sock, cJid)).subject.slice(0, 24); } catch {}
         }
-        rows.push(`${i + 1}. ${name}`);
+        rows.push(`\`${i + 1}.\` ${name}`);
       }
-      await sendPanel(sock, jid, msg, hud('SNIPE', `ARMED SECTORS (${list.length})`, rows, { icon: '👁️', sub: 'SUPABASE PERSISTED' }), [], { readKey });
+      await sendPanel(sock, jid, msg, hud('SNIPE', `Armed Sectors (${list.length})`, rows, { icon: '👁️', sub: 'Supabase Saved' }), [], { readKey });
 
     // ---------- OP PRESENCE SUITE (^p / ^presence) ----------
     } else if (cmd === 'p' || cmd === 'presence') {
@@ -2118,57 +2218,56 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
       const sub = parts[0] || '';
 
       if (!sub || sub === 'help') {
-        await sendPanel(sock, jid, msg, hud('PRESENCE', 'OP MODES', [
-          '^p typing          (perma type)',
-          '^p rec             (perma record)',
-          '^p glitch          (type/rec strobe)',
-          '^p mirror          (copycat chat)',
-          '^p fake <sec> [rec](phantom bait)',
-          '^p online          (24/7 online)',
-          '^p ghost           (stealth offline)',
-          '^p off | ^p alloff (stop modes)',
-        ], { icon: '👻', sub: 'CHATSTATE ENGINE' }), [], { human: false, readKey });
+        await sendPanel(sock, jid, msg, hud('PRESENCE', 'Modes', [
+          `TYPING: \`^p typing\` (perma type)`,
+          `REC: \`^p rec\` (perma audio)`,
+          `GLITCH: \`^p glitch\` (type/rec strobe)`,
+          `MIRROR: \`^p mirror\` (copycat chat)`,
+          `FAKE: \`^p fake <sec> [rec]\``,
+          `GLOBAL: \`^p online\` | \`^p ghost\``,
+          `STOP: \`^p off\` | \`^p alloff\``,
+        ], { icon: '👻' }), [], { human: false, readKey });
         return;
       }
 
       if (sub === 'typing' || sub === 'type') {
         startChatPresenceMode(sock, jid, 'typing');
-        await sendPanel(sock, jid, msg, hud('PRESENCE', 'PERMA-TYPING LOCKED', [
-          `STATE : COMPOSING (LOOP 7.5s)`,
-          `STOP  : ^p off`,
+        await sendPanel(sock, jid, msg, hud('PRESENCE', 'Perma-Typing Locked', [
+          `STATE: Composing (7.5s refresh)`,
+          `STOP: \`^p off\``,
         ], { icon: '⌨️', sub: chatType }), [], { human: false, readKey });
 
       } else if (sub === 'rec' || sub === 'recording') {
         startChatPresenceMode(sock, jid, 'rec');
-        await sendPanel(sock, jid, msg, hud('PRESENCE', 'PERMA-RECORDING LOCKED', [
-          `STATE : RECORDING AUDIO (7.5s)`,
-          `STOP  : ^p off`,
+        await sendPanel(sock, jid, msg, hud('PRESENCE', 'Perma-Recording Locked', [
+          `STATE: Recording audio (7.5s refresh)`,
+          `STOP: \`^p off\``,
         ], { icon: '🎙️', sub: chatType }), [], { human: false, readKey });
 
       } else if (sub === 'glitch' || sub === 'strobe') {
         startChatPresenceMode(sock, jid, 'glitch');
-        await sendPanel(sock, jid, msg, hud('PRESENCE', 'GLITCH STROBE ARMED', [
-          `CYCLE : TYPING <-> RECORDING`,
-          `RATE  : 2.8s ALTERNATING`,
-          `STOP  : ^p off`,
-        ], { icon: '⚡', sub: 'DUAL-STATE ILLUSION' }), [], { human: false, readKey });
+        await sendPanel(sock, jid, msg, hud('PRESENCE', 'Glitch Strobe Armed', [
+          `CYCLE: Typing ↔ Recording`,
+          `RATE: 2.8s alternating`,
+          `STOP: \`^p off\``,
+        ], { icon: '⚡' }), [], { human: false, readKey });
 
       } else if (sub === 'mirror' || sub === 'copy') {
         startChatPresenceMode(sock, jid, 'mirror');
-        await sendPanel(sock, jid, msg, hud('PRESENCE', 'SHADOW MIRROR ARMED', [
-          `MODE  : LIVE COPYCAT HOOK`,
-          `SYNC  : MIRRORS TYPING & AUDIO`,
-          `STOP  : ^p off`,
-        ], { icon: '🪞', sub: 'PRESENCE SUBSCRIBE' }), [], { human: false, readKey });
+        await sendPanel(sock, jid, msg, hud('PRESENCE', 'Shadow Mirror Armed', [
+          `MODE: Live copycat hook`,
+          `SYNC: Mirrors typing & audio`,
+          `STOP: \`^p off\``,
+        ], { icon: '🪞' }), [], { human: false, readKey });
 
       } else if (sub === 'fake') {
         const secs = Math.min(60, Math.max(3, parseInt(parts[1], 10) || 12));
         const fakeState = parts[2] === 'rec' || parts[2] === 'recording' ? 'recording' : 'composing';
-        const label = fakeState === 'recording' ? 'RECORDING' : 'TYPING';
-        await sendPanel(sock, jid, msg, hud('PRESENCE', 'PHANTOM BAIT LAUNCHED', [
-          `STATE : ${label} FOR ${secs}s`,
-          `DROP  : SILENT PAUSE AFTER`,
-        ], { icon: '👻', sub: 'ZERO-MSG BAIT' }), [], { human: false, readKey });
+        const label = fakeState === 'recording' ? 'Recording' : 'Typing';
+        await sendPanel(sock, jid, msg, hud('PRESENCE', 'Phantom Bait Launched', [
+          `STATE: ${label} for ${secs}s`,
+          `DROP: Silent pause after`,
+        ], { icon: '👻' }), [], { human: false, readKey });
 
         stopChatPresence(jid, false);
         const endAt = Date.now() + secs * 1000;
@@ -2194,47 +2293,47 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
 
       } else if (sub === 'online') {
         startGlobalPresenceMode('online');
-        await sendPanel(sock, jid, msg, hud('PRESENCE', 'IMMORTAL ONLINE', [
-          `SCOPE : GLOBAL ACCOUNT`,
-          `STATE : ALWAYS AVAILABLE`,
-          `STOP  : ^p alloff`,
-        ], { icon: '🟢', sub: '24/7 ONLINE LOCK' }), [], { human: false, readKey });
+        await sendPanel(sock, jid, msg, hud('PRESENCE', 'Immortal Online', [
+          `SCOPE: Global account`,
+          `STATE: Always available`,
+          `STOP: \`^p alloff\``,
+        ], { icon: '🟢' }), [], { human: false, readKey });
 
       } else if (sub === 'ghost' || sub === 'offline') {
         startGlobalPresenceMode('ghost');
-        await sendPanel(sock, jid, msg, hud('PRESENCE', 'GHOST MODE ACTIVE', [
-          `SCOPE : GLOBAL ACCOUNT`,
-          `STATE : UNAVAILABLE (STEALTH)`,
-          `PUSH  : PHONE ALERTS PRESERVED`,
-          `STOP  : ^p alloff`,
-        ], { icon: '👻', sub: 'STEALTH CLOAK' }), [], { human: false, readKey });
+        await sendPanel(sock, jid, msg, hud('PRESENCE', 'Ghost Mode Active', [
+          `SCOPE: Global account`,
+          `STATE: Unavailable (Stealth)`,
+          `PUSH: Phone alerts preserved`,
+          `STOP: \`^p alloff\``,
+        ], { icon: '👻' }), [], { human: false, readKey });
 
       } else if (sub === 'off' || sub === 'stop') {
         const stopped = stopChatPresence(jid, true);
-        await sendPanel(sock, jid, msg, hud('PRESENCE', 'CHAT PRESENCE OFF', [
-          `STATUS : ${stopped ? 'PAUSED & CLEARED' : 'NO ACTIVE CHAT MODE'}`,
-          `GLOBAL : ${globalPresenceMode || 'NONE'}`,
+        await sendPanel(sock, jid, msg, hud('PRESENCE', 'Chat Presence Off', [
+          `STATUS: ${stopped ? 'Paused & cleared' : 'No active chat mode'}`,
+          `GLOBAL: ${globalPresenceMode || 'None'}`,
         ], { icon: '🛑', strike: stopped }), [], { human: false, readKey });
 
       } else if (sub === 'alloff' || sub === 'reset') {
         stopAllPresence();
-        await sendPanel(sock, jid, msg, hud('PRESENCE', 'ALL PRESENCE CLEARED', [
-          `CHAT   : ALL STOPPED`,
-          `GLOBAL : RESET TO NORMAL`,
+        await sendPanel(sock, jid, msg, hud('PRESENCE', 'All Presence Cleared', [
+          `CHAT: All stopped`,
+          `GLOBAL: Reset to normal`,
         ], { icon: '🛑', strike: true }), [], { human: false, readKey });
 
       } else {
-        await sendPanel(sock, jid, msg, hud('PRESENCE', 'UNKNOWN MODE', ['Run ^p help to view modes.'], { icon: '👻' }), [], { readKey });
+        await sendPanel(sock, jid, msg, hud('PRESENCE', 'Unknown Mode', ['Run `^p help` to view modes.'], { icon: '👻' }), [], { readKey });
       }
 
     // ---------- LIVE PRESENCE RADAR (^radar, ^unradar, ^radars) ----------
     } else if (cmd === 'radar') {
-      const target = getExplicitTargetJid(msg, jid, isGroup);
+      const target = getExplicitTargetJid(msg, jid, isGroup, args, sock);
       if (!target) {
-        await sendPanel(sock, jid, msg, hud('RADAR', 'USAGE', [
-          '^radar @user (or reply)',
-          'In DM: just type ^radar',
-          'Stop : ^unradar @user',
+        await sendPanel(sock, jid, msg, hud('RADAR', 'Usage', [
+          `TAG: \`^radar @user\` (or reply)`,
+          `DM: Just type \`^radar\``,
+          `STOP: \`^unradar @user\``,
         ], { icon: '📡' }), [], { readKey });
         return;
       }
@@ -2252,56 +2351,53 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
       await sock.presenceSubscribe(resolved).catch(() => {});
       if (isGroup) await sock.presenceSubscribe(jid).catch(() => {});
 
-      await sendPanel(sock, jid, msg, hud('RADAR', 'TARGET LOCKED', [
-        `TRACKING : ONLINE / TYPE / REC`,
-        `ALERTS   : SENT TO YOUR DM`,
-        `COOLDOWN : 45s ANTI-SPAM`,
-        `STOP     : ^unradar @user`,
-      ], { icon: '📡', sub: 'LIVE TELEMETRY SPY', footer: `Target: ${jidTag(resolved)}` }), [resolved], { human: false, readKey });
+      await sendPanel(sock, jid, msg, hud('RADAR', 'Target Locked', [
+        `TRACKING: Online / Typing / Rec`,
+        `ALERTS: Sent to your DM`,
+        `COOLDOWN: 45s anti-spam`,
+        `STOP: \`^unradar @user\``,
+      ], { icon: '📡', footer: jidTag(resolved) }), [resolved], { human: false, readKey });
 
     } else if (cmd === 'unradar') {
       if (args.toLowerCase() === 'all') {
         const count = radarTargets.size;
         radarTargets.clear();
-        await sendPanel(sock, jid, msg, hud('RADAR', 'ALL RADARS CLEARED', [`REMOVED : ${count}`], { icon: '📡', strike: true }), [], { readKey });
+        await sendPanel(sock, jid, msg, hud('RADAR', 'All Radars Cleared', [`REMOVED: ${count}`], { icon: '📡', strike: true }), [], { readKey });
         return;
       }
-      const target = getExplicitTargetJid(msg, jid, isGroup);
+      const target = getExplicitTargetJid(msg, jid, isGroup, args, sock);
       if (!target) {
-        await sendPanel(sock, jid, msg, hud('RADAR', 'USAGE', ['^unradar @user', '^unradar all'], { icon: '📡' }), [], { readKey });
+        await sendPanel(sock, jid, msg, hud('RADAR', 'Usage', ['`^unradar @user` or `^unradar all`'], { icon: '📡' }), [], { readKey });
         return;
       }
       const resolved = toPreferredDmJid(target);
       const removed = radarTargets.delete(resolved.split('@')[0]) || radarTargets.delete(target.split('@')[0]);
-      await sendPanel(sock, jid, msg, hud('RADAR', 'TARGET RELEASED', [
-        `STATUS : ${removed ? 'STOPPED TRACKING' : 'NOT ON RADAR'}`,
-      ], { icon: '📡', strike: removed, footer: `Target: ${jidTag(resolved)}` }), [resolved], { readKey });
+      await sendPanel(sock, jid, msg, hud('RADAR', 'Target Released', [
+        `STATUS: ${removed ? 'Stopped tracking' : 'Not on radar'}`,
+      ], { icon: '📡', strike: removed, footer: jidTag(resolved) }), [resolved], { readKey });
 
     } else if (cmd === 'radars') {
       const list = [...radarTargets.values()];
       if (!list.length) {
-        await sendPanel(sock, jid, msg, hud('RADAR', 'ACTIVE TARGETS', ['NONE — Run ^radar @user'], { icon: '📡' }), [], { readKey });
+        await sendPanel(sock, jid, msg, hud('RADAR', 'Active Targets', ['None — run `^radar @user`'], { icon: '📡' }), [], { readKey });
         return;
       }
       const mentions = list.slice(0, 15).map((e) => e.targetJid);
-      const formatted = mentions.map((id, i) => `│ \`${i + 1}.\` ${jidTag(id)}`).join('\n');
+      const formatted = mentions.map((id, i) => `> \`${i + 1}.\` ${jidTag(id)}`).join('\n');
       const text = [
-        `📡 *𝗙𝗢𝗥𝗕𝟭𝗗* ⟐ \`RADAR\``,
-        `▸ *TRACKED TARGETS*  _(${list.length} Active)_`,
-        `┌───────────────────`,
+        `📡 *𝗙𝗢𝗥𝗕𝟭𝗗* · \`RADAR\``,
+        `> *Tracked Targets* · _${list.length} Active_`,
         formatted,
-        `└───────────────────`,
-        `⟐ _FORB1D // v7.0_`,
       ].join('\n');
       await sendPanel(sock, jid, msg, text, mentions, { readKey });
 
     // ---------- ACCESS CONTROL (OWNER + GRANTED) ----------
     } else if (cmd === 'grant') {
-      const targets = getAllExplicitTargetJids(msg, jid, isGroup);
+      const targets = getAllExplicitTargetJids(msg, jid, isGroup, args, sock);
       if (!targets.length) {
-        await sendPanel(sock, jid, msg, hud('ACCESS', 'GRANT USAGE', [
-          '^grant @u1 @u2 (or reply)',
-          'In DM: just type ^grant',
+        await sendPanel(sock, jid, msg, hud('ACCESS', 'Grant Usage', [
+          `TAG: \`^grant @u1 @u2\` (or reply)`,
+          `DM: Just type \`^grant\``,
         ], { icon: '🔐' }), [], { readKey });
         return;
       }
@@ -2311,28 +2407,28 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
         await addGrantIds(linkedIds);
         totalLinked += linkedIds.length;
       }
-      const text = hud('ACCESS', 'FULL CLEARANCE GRANTED', [
-        `USERS  : ${targets.length} OPERATOR(S)`,
-        `SCOPE  : ALL ^ COMMANDS + SNIPE DM`,
-        `LINKED : ${totalLinked} ID(s) (GC + DM)`,
-        `REVOKE : ^revoke @user`,
-      ], { icon: '🔓', sub: 'OPERATOR PROMOTED', footer: targets.slice(0, 10).map(jidTag).join(' ') });
+      const text = hud('ACCESS', 'Full Clearance Granted', [
+        `USERS: ${targets.length} operator(s)`,
+        `SCOPE: All ^ commands + Snipe DMs`,
+        `LINKED: ${totalLinked} ID(s) (GC + DM)`,
+        `REVOKE: \`^revoke @user\``,
+      ], { icon: '🔓', footer: targets.slice(0, 10).map(jidTag).join(' ') });
       await sendPanel(sock, jid, msg, text, targets, { readKey });
 
     } else if (cmd === 'revoke' || cmd === 'ungrant') {
       if (args.toLowerCase() === 'all') {
         const cleared = await clearAllGrants();
-        await sendPanel(sock, jid, msg, hud('ACCESS', 'ALL GRANTS WIPED', [
-          `REMOVED : ${cleared} ID(s)`,
-          `MODE    : OWNER ONLY`,
-        ], { icon: '🔒', sub: 'LOCKDOWN', strike: true }), [], { readKey });
+        await sendPanel(sock, jid, msg, hud('ACCESS', 'All Grants Wiped', [
+          `REMOVED: ${cleared} ID(s)`,
+          `MODE: Owner only`,
+        ], { icon: '🔒', strike: true }), [], { readKey });
         return;
       }
-      const targets = getAllExplicitTargetJids(msg, jid, isGroup);
+      const targets = getAllExplicitTargetJids(msg, jid, isGroup, args, sock);
       if (!targets.length) {
-        await sendPanel(sock, jid, msg, hud('ACCESS', 'REVOKE USAGE', [
-          '^revoke @u1 @u2 (or reply)',
-          '^revoke all   (wipe all)',
+        await sendPanel(sock, jid, msg, hud('ACCESS', 'Revoke Usage', [
+          `USER: \`^revoke @u1 @u2\` (or reply)`,
+          `ALL: \`^revoke all\``,
         ], { icon: '🔒' }), [], { readKey });
         return;
       }
@@ -2341,25 +2437,22 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
         const linkedIds = await resolveAllIdsForTarget(sock, jid, isGroup, target);
         removed += await removeGrantIds(linkedIds);
       }
-      const text = hud('ACCESS', 'CLEARANCE REVOKED', [
-        `STATUS : ${removed ? 'REMOVED' : 'NOT ON LIST'}`,
-      ], { icon: '🔒', sub: 'ACCESS TERMINATED', strike: Boolean(removed), footer: targets.slice(0, 10).map(jidTag).join(' ') });
+      const text = hud('ACCESS', 'Clearance Revoked', [
+        `STATUS: ${removed ? 'Removed' : 'Not on list'}`,
+      ], { icon: '🔒', strike: Boolean(removed), footer: targets.slice(0, 10).map(jidTag).join(' ') });
       await sendPanel(sock, jid, msg, text, targets, { readKey });
 
     } else if (cmd === 'grants') {
       const list = [...grantedUsers];
       if (!list.length) {
-        await sendPanel(sock, jid, msg, hud('ACCESS', 'OPERATOR ROSTER', ['NONE — OWNER ONLY MODE'], { icon: '🔐' }), [], { readKey });
+        await sendPanel(sock, jid, msg, hud('ACCESS', 'Operator Roster', ['None — owner only mode'], { icon: '🔐' }), [], { readKey });
         return;
       }
-      const formatted = list.slice(0, 20).map((id, i) => `│ \`${i + 1}.\` ${jidTag(id)}`).join('\n');
+      const formatted = list.slice(0, 20).map((id, i) => `> \`${i + 1}.\` ${jidTag(id)}`).join('\n');
       const text = [
-        `🔐 *𝗙𝗢𝗥𝗕𝟭𝗗* ⟐ \`ACCESS\``,
-        `▸ *GRANTED OPERATORS*  _(${list.length} IDs)_`,
-        `┌───────────────────`,
+        `🔐 *𝗙𝗢𝗥𝗕𝟭𝗗* · \`ACCESS\``,
+        `> *Granted Operators* · _${list.length} IDs_`,
         formatted,
-        `└───────────────────`,
-        `⟐ _FORB1D // FULL CLEARANCE_`,
       ].join('\n');
       await sendPanel(sock, jid, msg, text, list.slice(0, 20), { readKey });
 
@@ -2373,18 +2466,17 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
         sock,
         jid,
         msg,
-        `⚡ *𝗙𝗢𝗥𝗕𝟭𝗗* ⟐ \`PING\`\n▸ _Measuring live WS RTT..._`,
+        `⚡ *𝗙𝗢𝗥𝗕𝟭𝗗* · \`PING\`\n> _Measuring live WS RTT..._`,
         [],
         { human: false }
       );
       const rtt = Date.now() - t0;
       const rating = rtt < 180 ? 'ELITE' : rtt < 380 ? 'FAST' : 'STABLE';
       const sigPct = rtt < 150 ? 100 : rtt < 300 ? 80 : rtt < 500 ? 60 : 40;
-      const text = hud('CORE', 'LATENCY TELEMETRY', [
-        `WS RTT : ${rtt} ms`,
-        `SIGNAL : ${bar(sigPct, 8)}`,
-        `TIER   : ${rating}`,
-        `ENGINE : v7.0 ZERO-LEAK`,
+      const text = hud('PING', 'Latency Telemetry', [
+        `WS RTT: ${rtt} ms`,
+        `SIGNAL: ${bar(sigPct, 8)}`,
+        `TIER: ${rating}`,
       ], { icon: '⚡', sub: `${chatType} · ${roleLabel}` });
       await editPanel(sock, jid, sent?.key, text);
 
@@ -2392,25 +2484,25 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
       const mem = process.memoryUsage();
       const rssMb = (mem.rss / 1024 / 1024).toFixed(1);
       const heapMb = (mem.heapUsed / 1024 / 1024).toFixed(1);
-      const text = hud('CORE', 'SYSTEM ONLINE', [
-        `STATUS : ACTIVE (v7.0)`,
-        `AUTH   : SINGLE-INIT RAM + PG`,
-        `SNIPE  : ${snipeChats.size} chat(s) | ${snipeVault.size} cached`,
-        `REACT  : ${getUniqueAutoReactEntries().length} user(s) armed`,
-        `PRES   : ${presenceModes.size} chat / ${globalPresenceMode || 'off'} | R:${radarTargets.size}`,
-        `LOOPS  : CS(${csLoops.size}) RS(${rsLoops.size}) GC(${gcncLoops.size})`,
-        `RECON  : ${totalReconnects} auto-healed`,
-        `MEM    : ${rssMb}MB RSS / ${heapMb}MB HEAP`,
-        `UPTIME : ${formatUptime(Date.now() - startTime)}`,
-      ], { icon: '◈', sub: 'RAILWAY 24/7 NODE' });
+      const text = hud('CORE', 'System Online', [
+        `VERSION: v7.5 Clean Embed`,
+        `AUTH: RAM + Supabase PG`,
+        `SNIPE: ${snipeChats.size} chat(s) · ${snipeVault.size} cached`,
+        `REACT: ${getUniqueAutoReactEntries().length} user(s) armed`,
+        `PRESENCE: ${presenceModes.size} chat · ${globalPresenceMode || 'off'} · R:${radarTargets.size}`,
+        `LOOPS: CS(${csLoops.size}) RS(${rsLoops.size}) GC(${gcncLoops.size})`,
+        `RECON: ${totalReconnects} auto-healed`,
+        `MEM: ${rssMb}MB RSS / ${heapMb}MB Heap`,
+        `UPTIME: ${formatUptime(Date.now() - startTime)}`,
+      ], { icon: '👑', sub: 'Railway 24/7' });
       await sendPanel(sock, jid, msg, text, [], { human: false, readKey });
 
     } else if (cmd === 'uptime') {
-      const text = hud('CORE', 'SESSION RUNTIME', [
-        `UPTIME : ${formatUptime(Date.now() - startTime)}`,
-        `RECON  : ${totalReconnects} reconnect(s)`,
-        `MODE   : 24/7 AUTO-RESUME`,
-      ], { icon: '⏱️', sub: 'CLOCK TELEMETRY' });
+      const text = hud('CORE', 'Session Runtime', [
+        `UPTIME: ${formatUptime(Date.now() - startTime)}`,
+        `RECON: ${totalReconnects} reconnect(s)`,
+        `MODE: 24/7 Auto-Resume`,
+      ], { icon: '⏱️' });
       await sendPanel(sock, jid, msg, text, [], { human: false, readKey });
 
     // ---------- FUN (DM + GC) ----------
@@ -2419,33 +2511,33 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
       const aura = Math.floor(Math.random() * 101);
       const iq = Math.floor(Math.random() * 75) + 75;
       const rank = aura >= 85 ? 'APEX' : aura >= 60 ? 'SOLID' : aura >= 35 ? 'MID' : 'COOKED';
-      const text = hud('SCAN', 'VIBE TELEMETRY', [
-        `AURA  : ${bar(aura, 8)}`,
-        `BRAIN : ${iq} IQ`,
-        `CLASS : ${rank}`,
-      ], { icon: '🔮', sub: 'BIO-METRIC CHECK', footer: `Target: ${jidTag(target)}` });
+      const text = hud('VIBE', 'Bio-Metric Scan', [
+        `AURA: ${bar(aura, 8)}`,
+        `BRAIN: ${iq} IQ`,
+        `CLASS: ${rank}`,
+      ], { icon: '🔮', footer: jidTag(target) });
       await sendPanel(sock, jid, msg, text, [target], { human: humanFun, readKey });
 
     } else if (cmd === 'judge') {
       const target = getTargetJid(msg, jid, sock, isGroup);
       const subject = args || extractQuotedText(ctx) || 'Target behavior';
       const [verdict, note] = VERDICTS[Math.floor(Math.random() * VERDICTS.length)];
-      const text = hud('COURT', 'FORB1D TRIBUNAL', [
-        `CASE    : ${subject.slice(0, 26)}`,
-        `VERDICT : ${verdict}`,
-        `NOTE    : ${note}`,
-      ], { icon: '⚖️', sub: 'HIGH COMMAND RULING', footer: `Subject: ${jidTag(target)}` });
+      const text = hud('COURT', 'FORB1D Tribunal', [
+        `CASE: ${subject.slice(0, 28)}`,
+        `VERDICT: *${verdict}*`,
+        `NOTE: ${note}`,
+      ], { icon: '⚖️', footer: jidTag(target) });
       await sendPanel(sock, jid, msg, text, [target], { human: humanFun, readKey });
 
     } else if (cmd === 'rate') {
       const subject = args || extractQuotedText(ctx) || 'this';
       const score = Math.floor(Math.random() * 101);
       const tier = score >= 85 ? 'S-TIER' : score >= 65 ? 'A-TIER' : score >= 40 ? 'B-TIER' : 'F-TIER';
-      const text = hud('RATE', 'RATING ENGINE', [
-        `ITEM  : ${subject.slice(0, 26)}`,
-        `SCORE : ${bar(score, 8)}`,
-        `TIER  : ${tier}`,
-      ], { icon: '🎯', sub: 'PRECISION METER' });
+      const text = hud('RATE', 'Rating Engine', [
+        `ITEM: ${subject.slice(0, 28)}`,
+        `SCORE: ${bar(score, 8)}`,
+        `TIER: ${tier}`,
+      ], { icon: '🎯' });
       await sendPanel(sock, jid, msg, text, [], { human: humanFun, readKey });
 
     } else if (cmd === 'hack') {
@@ -2455,10 +2547,10 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
         sock,
         jid,
         msg,
-        hud('BREACH', 'INJECTING PAYLOAD', [
-          `STAGE : [1/3] LOCATING NODE`,
-          `LOAD  : ${bar(30, 10)}`,
-        ], { icon: '☠️', sub: 'SIMULATOR', footer: `Target: ${tag}` }),
+        hud('BREACH', 'Injecting Payload', [
+          `STAGE: [1/3] Locating node`,
+          `LOAD: ${bar(30, 10)}`,
+        ], { icon: '☠️', sub: 'Sim', footer: tag }),
         [target],
         { human: humanFun, readKey }
       );
@@ -2467,10 +2559,10 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
         activeSock,
         jid,
         sent?.key,
-        hud('BREACH', 'BYPASSING FIREWALL', [
-          `STAGE : [2/3] DUMPING LOGS`,
-          `LOAD  : ${bar(75, 10)}`,
-        ], { icon: '☠️', sub: 'SIMULATOR', footer: `Target: ${tag}` }),
+        hud('BREACH', 'Bypassing Firewall', [
+          `STAGE: [2/3] Dumping logs`,
+          `LOAD: ${bar(75, 10)}`,
+        ], { icon: '☠️', sub: 'Sim', footer: tag }),
         [target]
       );
       await sleep(950);
@@ -2485,17 +2577,17 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
         activeSock,
         jid,
         sent?.key,
-        hud('BREACH', 'SYSTEM COMPROMISED', [
-          `LOAD   : ${bar(100, 10)}`,
-          `STATUS : OWNED (SIM)`,
-          `INTEL  : ${pick}`,
-        ], { icon: '💀', sub: 'BREACH COMPLETE', footer: `Target: ${tag}` }),
+        hud('BREACH', 'System Compromised', [
+          `LOAD: ${bar(100, 10)}`,
+          `STATUS: Owned (Sim)`,
+          `INTEL: ${pick}`,
+        ], { icon: '💀', footer: tag }),
         [target]
       );
 
     } else if (cmd === 'type') {
       if (!args) {
-        await sendPanel(sock, jid, msg, hud('TYPE', 'USAGE', ['^type <short message>'], { icon: '⌨️' }), [], { readKey });
+        await sendPanel(sock, jid, msg, hud('TYPE', 'Usage', ['`^type <short message>`'], { icon: '⌨️' }), [], { readKey });
         return;
       }
       const clean = args.slice(0, 80);
@@ -2503,7 +2595,7 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
         sock,
         jid,
         msg,
-        hud('DECODE', 'CIPHER STREAM', [`DATA : ████████████`, `SYNC : ${bar(25, 8)}`], { icon: '🧬' }),
+        hud('DECODE', 'Cipher Stream', [`DATA: ████████████`, `SYNC: ${bar(25, 8)}`], { icon: '🧬' }),
         [],
         { readKey }
       );
@@ -2513,71 +2605,69 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
         activeSock,
         jid,
         sent?.key,
-        hud('DECODE', 'CIPHER STREAM', [`DATA : ${clean.slice(0, mid)}_`, `SYNC : ${bar(65, 8)}`], { icon: '🧬' })
+        hud('DECODE', 'Cipher Stream', [`DATA: ${clean.slice(0, mid)}_`, `SYNC: ${bar(65, 8)}`], { icon: '🧬' })
       );
       await sleep(750);
       const finalCard = [
-        `⚡ *𝗙𝗢𝗥𝗕𝟭𝗗* ⟐ \`BROADCAST\``,
+        `⚡ *𝗙𝗢𝗥𝗕𝟭𝗗* · \`BROADCAST\``,
         `> *${clean}*`,
-        `⟐ _FORB1D // v7.0_`,
       ].join('\n');
       await editPanel(activeSock, jid, sent?.key, finalCard);
 
     } else if (cmd === '8ball') {
       if (!args) {
-        await sendPanel(sock, jid, msg, hud('ORACLE', 'USAGE', ['^8ball <your question>'], { icon: '🎱' }), [], { readKey });
+        await sendPanel(sock, jid, msg, hud('ORACLE', 'Usage', ['`^8ball <your question>`'], { icon: '🎱' }), [], { readKey });
         return;
       }
       const ans = EIGHT_BALL[Math.floor(Math.random() * EIGHT_BALL.length)];
-      const text = hud('ORACLE', 'FORB1D PREDICTION', [
-        `Q : ${args.slice(0, 30)}`,
-        `A : ${ans}`,
-      ], { icon: '🎱', sub: 'FATE ENGINE' });
+      const text = hud('ORACLE', 'Prediction', [
+        `Q: ${args.slice(0, 32)}`,
+        `A: ${ans}`,
+      ], { icon: '🎱' });
       await sendPanel(sock, jid, msg, text, [], { human: humanFun, readKey });
 
     } else if (cmd === 'coin') {
       const side = Math.random() < 0.5 ? 'HEADS' : 'TAILS';
-      await sendPanel(sock, jid, msg, hud('RNG', 'COIN FLIP', [
-        `RESULT : ${side}`,
-        `ODDS   : 50 / 50`,
-      ], { icon: '🪙', sub: 'INSTANT DRAW' }), [], { human: humanFun, readKey });
+      await sendPanel(sock, jid, msg, hud('RNG', 'Coin Flip', [
+        `RESULT: *${side}*`,
+        `ODDS: 50 / 50`,
+      ], { icon: '🪙' }), [], { human: humanFun, readKey });
 
     } else if (cmd === 'roll') {
       const max = Math.min(1000, Math.max(2, parseInt(args, 10) || 6));
       const val = Math.floor(Math.random() * max) + 1;
-      await sendPanel(sock, jid, msg, hud('RNG', 'DICE ENGINE', [
-        `RANGE  : 1 - ${max}`,
-        `ROLLED : ${val}`,
-      ], { icon: '🎲', sub: 'INSTANT DRAW' }), [], { human: humanFun, readKey });
+      await sendPanel(sock, jid, msg, hud('RNG', 'Dice Engine', [
+        `RANGE: 1 – ${max}`,
+        `ROLLED: *${val}*`,
+      ], { icon: '🎲' }), [], { human: humanFun, readKey });
 
     } else if (cmd === 'mock') {
       const src = args || extractQuotedText(ctx);
       if (!src) {
-        await sendPanel(sock, jid, msg, hud('MOCK', 'USAGE', ['Reply with ^mock or ^mock <txt>'], { icon: '🎭' }), [], { readKey });
+        await sendPanel(sock, jid, msg, hud('MOCK', 'Usage', ['Reply with `^mock` or `^mock <text>`'], { icon: '🎭' }), [], { readKey });
         return;
       }
       const mocked = [...src]
         .map((ch, i) => (i % 2 ? ch.toUpperCase() : ch.toLowerCase()))
         .join('');
       const card = [
-        `🎭 *𝗙𝗢𝗥𝗕𝟭𝗗* ⟐ \`MOCK\``,
+        `🎭 *𝗙𝗢𝗥𝗕𝟭𝗗* · \`MOCK\``,
         `> *${mocked}*`,
-        `⟐ _FORB1D // v7.0_`,
       ].join('\n');
       await sendPanel(sock, jid, msg, card, [], { human: humanFun, readKey });
 
     } else if (cmd === 'react') {
       const emoji = extractFirstGrapheme(args) || '🔥';
       if (!ctx?.stanzaId) {
-        await sendPanel(sock, jid, msg, hud('REACT', 'USAGE', ['Reply to any msg: ^react 🔥'], { icon: '🔥' }), [], { readKey });
+        await sendPanel(sock, jid, msg, hud('REACT', 'Usage', ['Reply to any msg with `^react 🔥`'], { icon: '🔥' }), [], { readKey });
         return;
       }
-      const selfBare = normalizeId(sock.user?.id).split('@')[0];
+      const selfBares = new Set(getSelfIds(sock).map((id) => id.split('@')[0]));
       const quotedBare = normalizeId(ctx.participant || '').split('@')[0];
       const reactKey = {
         remoteJid: jid,
         id: ctx.stanzaId,
-        fromMe: Boolean(quotedBare && quotedBare === selfBare),
+        fromMe: Boolean(quotedBare && selfBares.has(quotedBare)),
       };
       if (isGroup && ctx.participant) reactKey.participant = ctx.participant;
       await sock.sendMessage(jid, { react: { text: emoji, key: reactKey } });
@@ -2589,20 +2679,20 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
       const delayMs = parsed.delayMs;
 
       if (!textMsg) {
-        await sendPanel(sock, jid, msg, hud('LOOPS', 'CS USAGE', [
-          '^cs <text> [delay]',
-          'Ex: ^cs hello test 0.5',
-          'Stop: ^uncs',
+        await sendPanel(sock, jid, msg, hud('LOOPS', 'CS Usage', [
+          `SYNTAX: \`^cs <text> [delay]\``,
+          `EX: \`^cs hello test 0.5\``,
+          `STOP: \`^uncs\``,
         ], { icon: '🔥' }), [], { human: false, readKey });
         return;
       }
 
-      await sendPanel(sock, jid, msg, hud('LOOPS', 'CS ENGINE ARMED', [
-        `MSG   : ${textMsg.slice(0, 26)}`,
-        `DELAY : ${(delayMs / 1000).toFixed(2)}s (AUTO-RESUME)`,
-        `SIZE  : ${CS_STACK_LINES}x SPACED STACK`,
-        `STOP  : ^uncs  |  ^stopall`,
-      ], { icon: '🔥', sub: `BY ${roleLabel}` }), [], { human: false, readKey });
+      await sendPanel(sock, jid, msg, hud('LOOPS', 'CS Engine Armed', [
+        `MSG: ${textMsg.slice(0, 26)}`,
+        `DELAY: ${(delayMs / 1000).toFixed(2)}s (Auto-Resume)`,
+        `SIZE: ${CS_STACK_LINES}x spaced stack`,
+        `STOP: \`^uncs\` · \`^stopall\``,
+      ], { icon: '🔥', sub: roleLabel }), [], { human: false, readKey });
 
       launchCsLoop(jid, textMsg, delayMs, true);
 
@@ -2612,26 +2702,26 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
       const delayMs = parsed.delayMs;
 
       if (!textMsg) {
-        await sendPanel(sock, jid, msg, hud('LOOPS', 'RS USAGE', [
-          '^rs <text> [delay]',
-          'Ex: ^rs FORB1D ON TOP 0.5',
-          'Stop: ^unrs',
+        await sendPanel(sock, jid, msg, hud('LOOPS', 'RS Usage', [
+          `SYNTAX: \`^rs <text> [delay]\``,
+          `EX: \`^rs FORB1D ON TOP 0.5\``,
+          `STOP: \`^unrs\``,
         ], { icon: '👑' }), [], { human: false, readKey });
         return;
       }
 
-      await sendPanel(sock, jid, msg, hud('LOOPS', 'RS ENGINE ARMED', [
-        `MSG   : ${textMsg.slice(0, 26)}`,
-        `DELAY : ${(delayMs / 1000).toFixed(2)}s (AUTO-RESUME)`,
-        `STYLE : 5 FORB1D HUDs (${RS_STACK_LINES}x)`,
-        `STOP  : ^unrs  |  ^stopall`,
-      ], { icon: '👑', sub: `BY ${roleLabel}` }), [], { human: false, readKey });
+      await sendPanel(sock, jid, msg, hud('LOOPS', 'RS Engine Armed', [
+        `MSG: ${textMsg.slice(0, 26)}`,
+        `DELAY: ${(delayMs / 1000).toFixed(2)}s (Auto-Resume)`,
+        `STYLE: 5 FORB1D templates (${RS_STACK_LINES}x)`,
+        `STOP: \`^unrs\` · \`^stopall\``,
+      ], { icon: '👑', sub: roleLabel }), [], { human: false, readKey });
 
       launchRsLoop(jid, textMsg, delayMs, true);
 
     } else if (cmd === 'gcnc') {
       if (!isGroup) {
-        await sendPanel(sock, jid, msg, hud('GROUP', 'GROUP ONLY', ['Run ^gcnc <text> [sec] in a GC.'], { icon: '🛡️' }), [], { human: false, readKey });
+        await sendPanel(sock, jid, msg, hud('GROUP', 'Group Only', ['Run `^gcnc <text> [sec]` in a GC.'], { icon: '🛡️' }), [], { human: false, readKey });
         return;
       }
 
@@ -2640,27 +2730,27 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
       const delayMs = parsed.delayMs;
 
       if (!baseName) {
-        await sendPanel(sock, jid, msg, hud('LOOPS', 'GCNC USAGE', [
-          '^gcnc <text> [delay]',
-          'Ex: ^gcnc test 1',
-          'Stop: ^ungcnc',
+        await sendPanel(sock, jid, msg, hud('LOOPS', 'GCNC Usage', [
+          `SYNTAX: \`^gcnc <text> [delay]\``,
+          `EX: \`^gcnc test 1\``,
+          `STOP: \`^ungcnc\``,
         ], { icon: '⚡' }), [], { human: false, readKey });
         return;
       }
 
-      await sendPanel(sock, jid, msg, hud('LOOPS', 'GCNC ENGINE ARMED', [
-        `BASE  : ${baseName}`,
-        `DELAY : ${(delayMs / 1000).toFixed(2)}s (AUTO-RESUME)`,
-        `TEMPL : 3 FORB1D KING`,
-        `STOP  : ^ungcnc  |  ^stopall`,
-      ], { icon: '⚡', sub: `BY ${roleLabel}` }), [], { human: false, readKey });
+      await sendPanel(sock, jid, msg, hud('LOOPS', 'GCNC Engine Armed', [
+        `BASE: ${baseName}`,
+        `DELAY: ${(delayMs / 1000).toFixed(2)}s (Auto-Resume)`,
+        `STYLE: 3 FORB1D templates`,
+        `STOP: \`^ungcnc\` · \`^stopall\``,
+      ], { icon: '⚡', sub: roleLabel }), [], { human: false, readKey });
 
       launchGcncLoop(jid, baseName, delayMs, true);
 
     // ---------- GROUP OPS ----------
     } else if (cmd === 'gcinfo') {
       if (!isGroup) {
-        await sendPanel(sock, jid, msg, hud('GROUP', 'GROUP ONLY', ['Run ^gcinfo inside a GC.'], { icon: '🛡️' }), [], { readKey });
+        await sendPanel(sock, jid, msg, hud('GROUP', 'Group Only', ['Run `^gcinfo` inside a GC.'], { icon: '🛡️' }), [], { readKey });
         return;
       }
       const meta = await getGroupMeta(sock, jid);
@@ -2668,46 +2758,42 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
       const created = meta.creation
         ? new Date(meta.creation * 1000).toISOString().slice(0, 10)
         : 'N/A';
-      const text = hud('GROUP', 'SECTOR INTEL', [
-        `NAME    : ${meta.subject.slice(0, 24)}`,
-        `MEMBERS : ${meta.participants.length}`,
-        `ADMINS  : ${admins}`,
-        `CREATED : ${created}`,
-        `DESC    : ${(meta.desc || 'None').slice(0, 26)}`,
-      ], { icon: '🛡️', sub: 'GROUP METADATA' });
+      const text = hud('GROUP', 'Sector Intel', [
+        `NAME: ${meta.subject.slice(0, 26)}`,
+        `MEMBERS: ${meta.participants.length}`,
+        `ADMINS: ${admins}`,
+        `CREATED: ${created}`,
+        `DESC: ${(meta.desc || 'None').slice(0, 28)}`,
+      ], { icon: '🛡️' });
       await sendPanel(sock, jid, msg, text, [], { readKey });
 
     } else if (cmd === 'admins') {
       if (!isGroup) {
-        await sendPanel(sock, jid, msg, hud('GROUP', 'GROUP ONLY', ['Run ^admins inside a GC.'], { icon: '🛡️' }), [], { readKey });
+        await sendPanel(sock, jid, msg, hud('GROUP', 'Group Only', ['Run `^admins` inside a GC.'], { icon: '🛡️' }), [], { readKey });
         return;
       }
       const meta = await getGroupMeta(sock, jid);
       const adminJids = meta.participants.filter((p) => p.admin).map((p) => p.id);
-      const list = adminJids.map((id, i) => `│ \`${i + 1}.\` ${jidTag(id)}`).join('\n');
+      const list = adminJids.map((id, i) => `> \`${i + 1}.\` ${jidTag(id)}`).join('\n');
       const text = [
-        `🛡️ *𝗙𝗢𝗥𝗕𝟭𝗗* ⟐ \`ADMINS\``,
-        `▸ *COMMAND ROSTER*  _(${adminJids.length} Active)_`,
-        `┌───────────────────`,
-        list || '│ _None_',
-        `└───────────────────`,
-        `⟐ _FORB1D // v7.0_`,
+        `🛡️ *𝗙𝗢𝗥𝗕𝟭𝗗* · \`ADMINS\``,
+        `> *Command Roster* · _${adminJids.length} Active_`,
+        list || '> _None_',
       ].join('\n');
       await sendPanel(sock, jid, msg, text, adminJids, { readKey });
 
     } else if (cmd === 'who') {
       if (!isGroup) {
-        await sendPanel(sock, jid, msg, hud('GROUP', 'GROUP ONLY', ['Run ^who <q> inside a GC.'], { icon: '🛡️' }), [], { readKey });
+        await sendPanel(sock, jid, msg, hud('GROUP', 'Group Only', ['Run `^who <q>` inside a GC.'], { icon: '🛡️' }), [], { readKey });
         return;
       }
       const meta = await getGroupMeta(sock, jid);
       const members = meta.participants.map((p) => p.id);
       const pick = members[Math.floor(Math.random() * members.length)];
       const q = args || 'is the main character?';
-      const text = hud('SELECT', 'TARGET LOCKED', [
-        `QUERY  : ${q.slice(0, 26)}`,
-        `STATUS : CONFIRMED`,
-      ], { icon: '🎯', sub: 'RANDOM SELECTOR', footer: `Selected: ${jidTag(pick)}` });
+      const text = hud('WHO', 'Target Locked', [
+        `QUERY: ${q.slice(0, 28)}`,
+      ], { icon: '🎯', footer: jidTag(pick) });
       await sendPanel(sock, jid, msg, text, [pick], { human: humanFun, readKey });
 
     } else if (cmd === 'ship') {
@@ -2727,23 +2813,23 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
       }
       const pct = Math.floor(Math.random() * 101);
       const status = pct >= 80 ? 'ELITE MATCH' : pct >= 50 ? 'SOLID ODDS' : 'FRIENDZONE';
-      const text = hud('SHIP', 'COMPATIBILITY SCAN', [
-        `SYNC   : ${bar(pct, 8)}`,
-        `STATUS : ${status}`,
-      ], { icon: '💘', sub: 'PAIR TELEMETRY', footer: `${jidTag(u1)} ╳ ${jidTag(u2)}` });
+      const text = hud('SHIP', 'Compatibility Scan', [
+        `SYNC: ${bar(pct, 8)}`,
+        `STATUS: ${status}`,
+      ], { icon: '💘', footer: `${jidTag(u1)} × ${jidTag(u2)}` });
       await sendPanel(sock, jid, msg, text, [u1, u2], { human: humanFun, readKey });
 
     } else if (cmd === 'poll') {
       const segs = args.split('|').map((s) => s.trim()).filter(Boolean);
       if (segs.length < 3) {
-        await sendPanel(sock, jid, msg, hud('POLL', 'USAGE', ['^poll Question | Opt 1 | Opt 2'], { icon: '📊' }), [], { readKey });
+        await sendPanel(sock, jid, msg, hud('POLL', 'Usage', ['`^poll Question | Opt 1 | Opt 2`'], { icon: '📊' }), [], { readKey });
         return;
       }
       const [question, ...options] = segs;
       const sent = await withTimeout(
         sock.sendMessage(jid, {
           poll: {
-            name: `◈ 𝗙𝗢𝗥𝗕𝟭𝗗 // ${question}`,
+            name: `👑 𝗙𝗢𝗥𝗕𝟭𝗗 · ${question}`,
             values: options.slice(0, 12),
             selectableCount: 1,
           },
@@ -2751,13 +2837,14 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
         10_000
       );
       trackSent(sent);
+      maybeAutoReactBotSent(sock, jid, sent);
 
     // ---------- UTILITIES ----------
     } else if (cmd === 'calc') {
       if (!args || args.length > 60 || !/^[0-9+\-*/().%\s]+$/.test(args)) {
-        await sendPanel(sock, jid, msg, hud('CALC', 'INVALID INPUT', [
-          'Use 0-9 + - * / ( ) % only.',
-          'Ex: ^calc (45*12)/3',
+        await sendPanel(sock, jid, msg, hud('CALC', 'Invalid Input', [
+          'Use `0-9 + - * / ( ) %` only.',
+          'Ex: `^calc (45*12)/3`',
         ], { icon: '🧮' }), [], { readKey });
         return;
       }
@@ -2765,58 +2852,58 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
       try {
         result = Function(`"use strict"; return (${args})`)();
       } catch {
-        await sendPanel(sock, jid, msg, hud('CALC', 'SYNTAX ERROR', ['Check brackets/operators.'], { icon: '🧮' }), [], { readKey });
+        await sendPanel(sock, jid, msg, hud('CALC', 'Syntax Error', ['Check brackets/operators.'], { icon: '🧮' }), [], { readKey });
         return;
       }
       if (typeof result !== 'number' || !Number.isFinite(result)) {
-        await sendPanel(sock, jid, msg, hud('CALC', 'MATH ERROR', ['Result is not finite.'], { icon: '🧮' }), [], { readKey });
+        await sendPanel(sock, jid, msg, hud('CALC', 'Math Error', ['Result is not finite.'], { icon: '🧮' }), [], { readKey });
         return;
       }
-      await sendPanel(sock, jid, msg, hud('CALC', 'COMPUTE RESULT', [
-        `EXPR   : ${args}`,
-        `RESULT : ${result}`,
-      ], { icon: '🧮', sub: 'MATH ENGINE' }), [], { readKey });
+      await sendPanel(sock, jid, msg, hud('CALC', 'Compute Result', [
+        `EXPR: ${args}`,
+        `RESULT: *${result}*`,
+      ], { icon: '🧮' }), [], { readKey });
 
     } else if (cmd === 'info') {
       const target = getTargetJid(msg, jid, sock, isGroup);
-      const arEntry = autoReactMap.get(target) || autoReactMap.get(toPreferredDmJid(target));
-      const text = hud('INTEL', 'TARGET DOSSIER', [
-        `CHAT   : ${chatType}`,
-        `ID     : ${target.split('@')[0]}`,
-        `GRANT  : ${grantedUsers.has(target) ? 'AUTHORIZED' : 'STANDARD'}`,
-        `REACT  : ${arEntry ? arEntry.emoji : 'NONE'}`,
-        `MSG ID : ${(ctx?.stanzaId || msg.key.id || '').slice(0, 16)}`,
-      ], { icon: '🪪', sub: 'USER METADATA', footer: `User: ${jidTag(target)}` });
+      const arEmoji = findAutoReactEmojiForIds([target]);
+      const text = hud('INTEL', 'Target Dossier', [
+        `CHAT: ${chatType}`,
+        `ID: ${target.split('@')[0]}`,
+        `GRANT: ${grantedUsers.has(target) ? 'Authorized' : 'Standard'}`,
+        `REACT: ${arEmoji || 'None'}`,
+        `MSG ID: ${(ctx?.stanzaId || msg.key.id || '').slice(0, 16)}`,
+      ], { icon: '🪪', footer: jidTag(target) });
       await sendPanel(sock, jid, msg, text, [target], { readKey });
 
     } else if (cmd === 'timer') {
       const [secRaw, ...labelParts] = args.split(/\s+/);
       const secs = parseInt(secRaw, 10);
       if (!secs || secs < 5 || secs > 600) {
-        await sendPanel(sock, jid, msg, hud('TIMER', 'USAGE', [
-          '^timer <5-600s> [label]',
-          'Ex: ^timer 60 break over',
+        await sendPanel(sock, jid, msg, hud('TIMER', 'Usage', [
+          `SYNTAX: \`^timer <5-600s> [label]\``,
+          `EX: \`^timer 60 break over\``,
         ], { icon: '⏱️' }), [], { readKey });
         return;
       }
       const label = labelParts.join(' ') || 'Timer complete';
-      await sendPanel(sock, jid, msg, hud('TIMER', 'COUNTDOWN ARMED', [
-        `TIME  : ${secs}s`,
-        `LABEL : ${label.slice(0, 26)}`,
-      ], { icon: '⏱️', sub: 'ACTIVE CLOCK' }), [], { readKey });
+      await sendPanel(sock, jid, msg, hud('TIMER', 'Countdown Armed', [
+        `TIME: ${secs}s`,
+        `LABEL: ${label.slice(0, 28)}`,
+      ], { icon: '⏱️' }), [], { readKey });
       const handle = setTimeout(() => {
         activeUserTimers.delete(handle);
         if (isShuttingDown || !isConnected || !activeSock) return;
-        sendPanel(activeSock, jid, null, hud('TIMER', 'COUNTDOWN DONE', [
-          `LABEL   : ${label.slice(0, 26)}`,
-          `ELAPSED : ${secs}s`,
-        ], { icon: '🔔', sub: 'TIME UP' }), [], { human: false }).catch(() => {});
+        sendPanel(activeSock, jid, null, hud('TIMER', 'Countdown Done', [
+          `LABEL: ${label.slice(0, 28)}`,
+          `ELAPSED: ${secs}s`,
+        ], { icon: '🔔' }), [], { human: false }).catch(() => {});
       }, secs * 1000);
       activeUserTimers.add(handle);
 
     } else if (cmd === 'del') {
       if (!ctx?.stanzaId) {
-        await sendPanel(sock, jid, msg, hud('DEL', 'USAGE', ['Reply to a bot msg with ^del'], { icon: '🗑️' }), [], { readKey });
+        await sendPanel(sock, jid, msg, hud('DEL', 'Usage', ['Reply to a bot msg with `^del`'], { icon: '🗑️' }), [], { readKey });
         return;
       }
       await sock.sendMessage(jid, {
@@ -2972,7 +3059,8 @@ async function startBot() {
         isConnected = true;
         reconnectReadyAt = Date.now() + 4000;
         if (wasReconnect) totalReconnects += 1;
-        console.log(`FORB1D // SYSTEM PANEL v7.0 online${wasReconnect ? ` (auto-resumed #${totalReconnects})` : ''}.`);
+        if (sock.user?.id && sock.user?.lid) learnIdentityPair(sock.user.id, sock.user.lid);
+        console.log(`FORB1D // CLEAN EMBED v7.5 online${wasReconnect ? ` (auto-resumed #${totalReconnects})` : ''}.`);
         void restoreSavedLoops();
         void resubscribePresenceWatchers(sock);
       }
