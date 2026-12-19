@@ -9,6 +9,15 @@ import makeWASocket, {
 import pg from 'pg';
 import pino from 'pino';
 
+// Filter noisy libsignal ratchet cleanup spam so Railway logs stay readable
+const _origLog = console.log.bind(console);
+const _origInfo = console.info.bind(console);
+const isSignalNoise = (args) =>
+  typeof args[0] === 'string' &&
+  (args[0].startsWith('Closing session') || args[0].startsWith('Removing old closed session'));
+console.log = (...args) => { if (!isSignalNoise(args)) _origLog(...args); };
+console.info = (...args) => { if (!isSignalNoise(args)) _origInfo(...args); };
+
 const PREFIX = '^';
 const PHONE_NUMBER = (process.env.PHONE_NUMBER || '').replace(/\D/g, '');
 const DB_URL = process.env.DATABASE_URL || '';
@@ -19,36 +28,48 @@ const RS_STACK_LINES = 16;
 const logger = pino({ level: 'silent' });
 const startTime = Date.now();
 
-// Runtime stores & caches
-const botSentIds = new Set();
-const recentBotPayloads = new Set();
-const processedIds = new Set();
+// Bounded, TTL-swept runtime stores (zero per-message setTimeout leaks)
+const botSentIds = new Map();        // id -> expiresAt
+const recentBotPayloads = new Map(); // fingerprint -> expiresAt
+const processedIds = new Map();      // id -> expiresAt
+const userCooldowns = new Map();     // actorKey -> lastAt
+const msgCache = new Map();          // id -> { msg, ts }
+const groupCache = new Map();        // jid -> { meta, ts }
+const retryMap = new Map();          // key -> { val, ts }
+
 const grantedUsers = new Set();
-const userCooldowns = new Map();
-const msgCache = new Map();     // Fixes "Waiting for this message" retries
-const groupCache = new Map();   // Live GC metadata cache
-const gcncLoops = new Map();    // Active ^gcnc loops per GC
-const csLoops = new Map();      // Active ^cs loops per chat
-const rsLoops = new Map();      // Active ^rs loops per chat
-const retryMap = new Map();     // Retry counter cache for Baileys
+const activeUserTimers = new Set();
+const gcncLoops = new Map();         // jid -> loop state
+const csLoops = new Map();           // jid -> loop state
+const rsLoops = new Map();           // jid -> loop state
 
 const msgRetryCounterCache = {
-  get: (key) => retryMap.get(key),
+  get: (key) => retryMap.get(key)?.val,
   set: (key, val) => {
-    retryMap.set(key, val);
-    if (retryMap.size > 1000) retryMap.delete(retryMap.keys().next().value);
+    retryMap.set(key, { val, ts: Date.now() });
+    if (retryMap.size > 500) retryMap.delete(retryMap.keys().next().value);
   },
   del: (key) => retryMap.delete(key),
   flushAll: () => retryMap.clear(),
 };
 
 let activeSock = null;
-let studyCutoffActive = false;
+let socketGeneration = 0;
+let isConnected = false;
 let isStarting = false;
-let grantsLoaded = false;
+let isShuttingDown = false;
+let isLoggedOut = false;
 let reconnectAttempts = 0;
-let activeCommandCount = 0;     // Priority lane: loops always yield while > 0
-let loopYieldUntil = 0;         // Brief post-command breathing window
+let totalReconnects = 0;
+let reconnectReadyAt = 0;
+let lastDisconnectAt = 0;
+let activeCommandCount = 0;
+let loopYieldUntil = 0;
+let reconnectTimer = null;
+
+let authStore = null;       // Single-init RAM+Postgres auth store
+let grantsLoaded = false;
+let loopsRestored = false;
 let flushAuthNow = async () => {};
 
 if (!DB_URL) {
@@ -98,6 +119,37 @@ function hasActiveLoops() {
   return csLoops.size > 0 || rsLoops.size > 0 || gcncLoops.size > 0;
 }
 
+function pruneMapByTtl(map, now, maxSize, getTs, ttlMs) {
+  for (const [k, v] of map) {
+    if (now - getTs(v) > ttlMs) map.delete(k);
+  }
+  while (map.size > maxSize) {
+    map.delete(map.keys().next().value);
+  }
+}
+
+// Single 60s sweeper keeps RAM completely flat over 24/7 runs
+const sweeperInterval = setInterval(() => {
+  const now = Date.now();
+  for (const [k, exp] of botSentIds) { if (now >= exp) botSentIds.delete(k); }
+  for (const [k, exp] of recentBotPayloads) { if (now >= exp) recentBotPayloads.delete(k); }
+  for (const [k, exp] of processedIds) { if (now >= exp) processedIds.delete(k); }
+
+  pruneMapByTtl(userCooldowns, now, 400, (ts) => ts, 60_000);
+  pruneMapByTtl(msgCache, now, 500, (e) => e.ts, 30 * 60_000);
+  pruneMapByTtl(groupCache, now, 200, (e) => e.ts, 5 * 60_000);
+  pruneMapByTtl(retryMap, now, 500, (e) => e.ts, 10 * 60_000);
+}, 60_000);
+
+// Watchdog: recovers automatically if a socket ever stalls silently
+const watchdogInterval = setInterval(() => {
+  if (isShuttingDown || isLoggedOut || isConnected || isStarting || reconnectTimer) return;
+  if (lastDisconnectAt && Date.now() - lastDisconnectAt > 45_000) {
+    console.log('Watchdog: socket stalled offline — forcing clean reconnect...');
+    void startBot();
+  }
+}, 30_000);
+
 // ---------------- WHATSAPP HUD OVERLAY ENGINE ----------------
 function bar(pct, size = 10) {
   const clamped = Math.max(0, Math.min(100, pct));
@@ -130,7 +182,7 @@ function hud(tag, title, lines, opts = {}) {
 function buildCommandShowcase(chatType, roleLabel) {
   return [
     `╬═❖ 👑 *𝗙𝗢𝗥𝗕𝟭𝗗 // 𝗦𝗬𝗦𝗧𝗘𝗠 𝗣𝗔𝗡𝗘𝗟* 👑 ❖═╬`,
-    `> \`v4.1 PRIORITY\` • \`${chatType}\` • \`${roleLabel}\``,
+    `> \`v5.0 ZERO-LEAK\` • \`${chatType}\` • \`${roleLabel}\``,
     `━━━━━━━━━━━━━━━`,
     `⚡ *CORE TELEMETRY*`,
     `> \`^panel\`  \`^ping\`  \`^alive\`  \`^uptime\``,
@@ -138,7 +190,7 @@ function buildCommandShowcase(chatType, roleLabel) {
     `🔐 *ACCESS CONTROL* _(Owner)_`,
     `> \`^grant @u\`  \`^revoke @u\`  \`^grants\``,
     ``,
-    `🔥 *OVERDRIVE LOOPS* _(DM + GC)_`,
+    `🔥 *AUTO-RESUME LOOPS* _(DM + GC)_`,
     `> \`^cs <msg> [sec]\` ➔ \`^uncs\``,
     `> \`^rs <msg> [sec]\` ➔ \`^unrs\``,
     `> \`^gcnc <txt> [sec]\` ➔ \`^ungcnc\``,
@@ -265,7 +317,43 @@ async function resolveAllIdsForTarget(sock, jid, isGroup, targetJid) {
   return [...found];
 }
 
-// ---------------- BULLETPROOF PRIORITY LOOP ENGINE ----------------
+// ---------------- PERSISTENT LOOP STORE (SURVIVES RECONNECTS & RESTARTS) ----------------
+async function initLoopsTable() {
+  await dbQuery(`
+    CREATE TABLE IF NOT EXISTS wa_loops (
+      loop_key TEXT PRIMARY KEY,
+      loop_type TEXT NOT NULL,
+      jid TEXT NOT NULL,
+      text_arg TEXT NOT NULL,
+      delay_ms INTEGER NOT NULL,
+      updated_at BIGINT NOT NULL
+    )
+  `);
+}
+
+function saveLoopToDb(type, jid, textArg, delayMs) {
+  const key = `${type}:${jid}`;
+  void dbQuery(
+    `INSERT INTO wa_loops (loop_key, loop_type, jid, text_arg, delay_ms, updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6)
+     ON CONFLICT (loop_key) DO UPDATE SET
+       text_arg = EXCLUDED.text_arg,
+       delay_ms = EXCLUDED.delay_ms,
+       updated_at = EXCLUDED.updated_at`,
+    [key, type, jid, textArg, delayMs, Date.now()]
+  ).catch((err) => console.error('saveLoopToDb warning:', err.message));
+}
+
+function deleteLoopFromDb(type, jid) {
+  const key = `${type}:${jid}`;
+  void dbQuery('DELETE FROM wa_loops WHERE loop_key = $1', [key]).catch(() => {});
+}
+
+function clearAllLoopsFromDb() {
+  void dbQuery('DELETE FROM wa_loops').catch(() => {});
+}
+
+// ---------------- BULLETPROOF AUTO-RESUME LOOP ENGINE ----------------
 const CS_EMOJIS = [
   '⚡', '🔥', '👑', '☠️', '💀', '😈', '⚔️', '🩸', '🖤', '💎',
   '🚀', '🎯', '💥', '⭐', '🌟', '✨', '🔱', '🛡️', '🕶️', '🎭',
@@ -322,8 +410,9 @@ function parseTextAndDelay(args, defaultMs, minMs, maxMs = 300_000) {
   return { text, delayMs };
 }
 
-function stopLoopFromMap(map, jid) {
+function stopLoopFromMap(map, type, jid, persistDelete = true) {
   const entry = map.get(jid);
+  if (persistDelete) deleteLoopFromDb(type, jid);
   if (!entry) return false;
   entry.stopped = true;
   clearTimeout(entry.timer);
@@ -331,31 +420,37 @@ function stopLoopFromMap(map, jid) {
   return true;
 }
 
-const stopGcncLoop = (jid) => stopLoopFromMap(gcncLoops, jid);
-const stopCsLoop = (jid) => stopLoopFromMap(csLoops, jid);
-const stopRsLoop = (jid) => stopLoopFromMap(rsLoops, jid);
+const stopGcncLoop = (jid, persistDelete = true) => stopLoopFromMap(gcncLoops, 'gcnc', jid, persistDelete);
+const stopCsLoop = (jid, persistDelete = true) => stopLoopFromMap(csLoops, 'cs', jid, persistDelete);
+const stopRsLoop = (jid, persistDelete = true) => stopLoopFromMap(rsLoops, 'rs', jid, persistDelete);
 
-function stopAllLoops() {
-  for (const jid of [...gcncLoops.keys()]) stopGcncLoop(jid);
-  for (const jid of [...csLoops.keys()]) stopCsLoop(jid);
-  for (const jid of [...rsLoops.keys()]) stopRsLoop(jid);
+function stopAllLoops(persistDelete = false) {
+  for (const jid of [...gcncLoops.keys()]) stopGcncLoop(jid, persistDelete);
+  for (const jid of [...csLoops.keys()]) stopCsLoop(jid, persistDelete);
+  for (const jid of [...rsLoops.keys()]) stopRsLoop(jid, persistDelete);
+  if (persistDelete) clearAllLoopsFromDb();
 }
 
-// Unified runner: always yields to incoming commands + applies adaptive backpressure
-function startPriorityLoop({ map, jid, delayMs, label, runTick }) {
-  stopLoopFromMap(map, jid);
+function startPriorityLoop({ map, type, jid, delayMs, label, runTick }) {
+  stopLoopFromMap(map, type, jid, false);
   const state = { stopped: false, timer: null, inFlight: false, consecutiveErrors: 0 };
   map.set(jid, state);
 
   const schedule = (waitMs) => {
-    if (state.stopped || studyCutoffActive) return;
+    if (state.stopped || isShuttingDown || isLoggedOut) return;
     clearTimeout(state.timer);
     state.timer = setTimeout(loopStep, Math.max(150, waitMs));
   };
 
   const loopStep = async () => {
-    if (state.stopped || studyCutoffActive) {
-      stopLoopFromMap(map, jid);
+    if (state.stopped || isShuttingDown || isLoggedOut) {
+      stopLoopFromMap(map, type, jid, false);
+      return;
+    }
+
+    // Auto-pause during any 428/515/408 disconnect and auto-resume once settled
+    if (!isConnected || !activeSock || Date.now() < reconnectReadyAt) {
+      schedule(1000);
       return;
     }
 
@@ -381,21 +476,34 @@ function startPriorityLoop({ map, jid, delayMs, label, runTick }) {
       state.consecutiveErrors = 0;
     } catch (err) {
       sendMs = Date.now() - t0;
+      const errMsg = String(err?.message || err || '');
+      const isTransient =
+        !isConnected ||
+        /connection closed|timed out|stream errored|428|515|408|socket|precondition|not open|econnreset|enotfound/i.test(errMsg);
+
+      // Never kill the loop on temporary WA drops — pause cleanly and auto-resume
+      if (isTransient) {
+        schedule(2000);
+        return;
+      }
+
       state.consecutiveErrors += 1;
-      console.error(`${label} error:`, err?.message || err);
+      console.error(`${label} error:`, errMsg);
       if (state.consecutiveErrors >= 5) {
         state.inFlight = false;
-        stopLoopFromMap(map, jid);
-        await sendPanel(liveSock, jid, null, hud('ALERT', `${label} AUTO-STOPPED`, [
-          `REASON : 5 consecutive errors`,
-        ], { icon: '⚠️', strike: true }), [], { human: false });
+        stopLoopFromMap(map, type, jid, true);
+        if (isConnected && activeSock) {
+          await sendPanel(activeSock, jid, null, hud('ALERT', `${label} AUTO-STOPPED`, [
+            `REASON : ${errMsg.slice(0, 32) || '5 consecutive errors'}`,
+          ], { icon: '⚠️', strike: true }), [], { human: false });
+        }
         return;
       }
     } finally {
       state.inFlight = false;
     }
 
-    // Adaptive backpressure: if WA slows down (>1.2s), breathe so commands stay instant
+    // Adaptive backpressure so inbound commands stay instant even under heavy load
     const nextDelay = sendMs > 1200
       ? Math.max(delayMs, Math.min(2500, sendMs))
       : delayMs;
@@ -406,39 +514,99 @@ function startPriorityLoop({ map, jid, delayMs, label, runTick }) {
   return state;
 }
 
-// ---------------- HARD 10:00 PM IST STUDY CUTOFF ----------------
-function getMsUntilCutoff() {
-  const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
-  const nowIst = new Date(Date.now() + IST_OFFSET_MS);
-  const cutoffIst = new Date(nowIst);
-  cutoffIst.setUTCHours(22, 0, 0, 0);
-  return cutoffIst.getTime() - nowIst.getTime();
+function launchCsLoop(jid, textMsg, delayMs, persist = true) {
+  if (persist) saveLoopToDb('cs', jid, textMsg, delayMs);
+  let emojiDeck = shuffleArray(CS_EMOJIS);
+  let idx = 0;
+
+  startPriorityLoop({
+    map: csLoops,
+    type: 'cs',
+    jid,
+    delayMs,
+    label: 'CS',
+    runTick: async (liveSock) => {
+      if (idx >= emojiDeck.length) {
+        emojiDeck = shuffleArray(CS_EMOJIS, emojiDeck[emojiDeck.length - 1]);
+        idx = 0;
+      }
+      const emoji = emojiDeck[idx++];
+      const formatted = formatBigStackedCs(textMsg, emoji, CS_STACK_LINES);
+      rememberPayload(formatted);
+      const sent = await withTimeout(liveSock.sendMessage(jid, { text: formatted }), 8000);
+      trackSent(sent);
+    },
+  });
 }
 
-function scheduleStudyCutoff() {
-  const msLeft = getMsUntilCutoff();
+function launchRsLoop(jid, textMsg, delayMs, persist = true) {
+  if (persist) saveLoopToDb('rs', jid, textMsg, delayMs);
+  const templates = buildRsTemplates(textMsg);
+  let idx = 0;
 
-  const triggerStop = async () => {
-    studyCutoffActive = true;
-    stopAllLoops();
-    await flushAuthNow().catch(() => {});
-    console.log('\n[10:00 PM IST] STUDY CUTOFF — FORB1D SB paused. Go study!');
-    try { activeSock?.end(new Error('10 PM study cutoff')); } catch {}
-    setInterval(() => {}, 60 * 60 * 1000);
-  };
+  startPriorityLoop({
+    map: rsLoops,
+    type: 'rs',
+    jid,
+    delayMs,
+    label: 'RS',
+    runTick: async (liveSock) => {
+      const line = templates[idx % templates.length];
+      idx += 1;
+      const formatted = formatBigRs(line, RS_STACK_LINES);
+      rememberPayload(formatted);
+      const sent = await withTimeout(liveSock.sendMessage(jid, { text: formatted }), 8000);
+      trackSent(sent);
+    },
+  });
+}
 
-  if (msLeft <= 0) {
-    void triggerStop();
-    return false;
+function launchGcncLoop(jid, baseName, delayMs, persist = true) {
+  if (persist) saveLoopToDb('gcnc', jid, baseName, delayMs);
+  const templates = buildGcncTemplates(baseName);
+  let idx = 0;
+
+  startPriorityLoop({
+    map: gcncLoops,
+    type: 'gcnc',
+    jid,
+    delayMs,
+    label: 'GCNC',
+    runTick: async (liveSock) => {
+      const subject = templates[idx % templates.length];
+      idx += 1;
+      await withTimeout(liveSock.groupUpdateSubject(jid, subject), 8000);
+    },
+  });
+}
+
+async function restoreSavedLoops() {
+  if (loopsRestored) return;
+  loopsRestored = true;
+  try {
+    const { rows } = await dbQuery('SELECT loop_type, jid, text_arg, delay_ms FROM wa_loops');
+    if (!rows.length) return;
+    for (const row of rows) {
+      const delay = Math.max(200, Math.min(300_000, Number(row.delay_ms) || 1000));
+      if (row.loop_type === 'cs' && !csLoops.has(row.jid)) {
+        launchCsLoop(row.jid, row.text_arg, delay, false);
+      } else if (row.loop_type === 'rs' && !rsLoops.has(row.jid)) {
+        launchRsLoop(row.jid, row.text_arg, delay, false);
+      } else if (row.loop_type === 'gcnc' && !gcncLoops.has(row.jid)) {
+        launchGcncLoop(row.jid, row.text_arg, Math.max(500, delay), false);
+      }
+    }
+    console.log(`Auto-resumed ${rows.length} persistent loop(s) from Postgres.`);
+  } catch (err) {
+    loopsRestored = false;
+    console.error('Loop auto-resume warning:', err.message);
   }
-
-  console.log(`Hard cutoff armed: pausing in ${Math.ceil(msLeft / 60000)} min (10:00 PM IST).`);
-  setTimeout(() => void triggerStop(), msLeft);
-  return true;
 }
 
-// ---------------- RAM-FIRST POSTGRES AUTH STORE (ZERO DB LAG) ----------------
-async function useFastPostgresAuthState() {
+// ---------------- SINGLE-INIT RAM-FIRST POSTGRES AUTH STORE ----------------
+async function getOrInitAuthStore() {
+  if (authStore) return authStore;
+
   await dbQuery(`
     CREATE TABLE IF NOT EXISTS wa_auth (
       key_id TEXT PRIMARY KEY,
@@ -450,7 +618,7 @@ async function useFastPostgresAuthState() {
   const mem = new Map(rows.map((r) => [r.key_id, r.value]));
 
   const credsRaw = mem.get('creds');
-  const creds = credsRaw ? JSON.parse(credsRaw, BufferJSON.reviver) : initAuthCreds();
+  let creds = credsRaw ? JSON.parse(credsRaw, BufferJSON.reviver) : initAuthCreds();
 
   const pendingUpserts = new Map();
   const pendingDeletes = new Set();
@@ -494,7 +662,7 @@ async function useFastPostgresAuthState() {
   };
 
   const scheduleFlush = () => {
-    if (flushTimer) return;
+    if (flushTimer || isShuttingDown) return;
     const interval = hasActiveLoops() ? 2500 : 1200;
     flushTimer = setTimeout(() => {
       flushTimer = null;
@@ -554,6 +722,8 @@ async function useFastPostgresAuthState() {
     },
   };
 
+  const signalKeyStore = makeCacheableSignalKeyStore(keys, logger);
+
   const clearAuth = async () => {
     if (flushTimer) {
       clearTimeout(flushTimer);
@@ -562,37 +732,68 @@ async function useFastPostgresAuthState() {
     pendingUpserts.clear();
     pendingDeletes.clear();
     mem.clear();
+    creds = initAuthCreds();
+    authStore.state.creds = creds;
     await dbQuery('DELETE FROM wa_auth');
   };
 
-  return {
-    state: {
-      creds,
-      keys: makeCacheableSignalKeyStore(keys, logger),
-    },
+  authStore = {
+    state: { creds, keys: signalKeyStore },
     saveCreds,
     clearAuth,
   };
+  return authStore;
 }
 
 // ---------------- MESSAGE EXTRACTION & REAL-USER ENGINE ----------------
 function cacheMessage(id, message) {
   if (!id || !message) return;
-  msgCache.set(id, message);
-  if (msgCache.size > 800) msgCache.delete(msgCache.keys().next().value);
+  msgCache.set(id, { msg: message, ts: Date.now() });
+  if (msgCache.size > 550) msgCache.delete(msgCache.keys().next().value);
 }
 
 function markProcessed(id) {
-  if (!id || processedIds.has(id)) return false;
-  processedIds.add(id);
-  if (processedIds.size > 2000) processedIds.delete(processedIds.keys().next().value);
+  if (!id) return false;
+  const now = Date.now();
+  const existing = processedIds.get(id);
+  if (existing && now < existing) return false;
+  processedIds.set(id, now + 120_000);
+  if (processedIds.size > 1600) processedIds.delete(processedIds.keys().next().value);
   return true;
 }
 
+function payloadFingerprint(text) {
+  if (!text) return '';
+  return `${text.length}:${text.slice(0, 64)}:${text.slice(-24)}`;
+}
+
 function rememberPayload(text) {
-  if (!text) return;
-  recentBotPayloads.add(text);
-  setTimeout(() => recentBotPayloads.delete(text), 6000);
+  const fp = payloadFingerprint(text);
+  if (!fp) return;
+  recentBotPayloads.set(fp, Date.now() + 8000);
+  if (recentBotPayloads.size > 250) recentBotPayloads.delete(recentBotPayloads.keys().next().value);
+}
+
+function isRecentBotPayload(text) {
+  const fp = payloadFingerprint(text);
+  const exp = recentBotPayloads.get(fp);
+  if (!exp) return false;
+  if (Date.now() >= exp) {
+    recentBotPayloads.delete(fp);
+    return false;
+  }
+  return true;
+}
+
+function isBotSentId(id) {
+  if (!id) return false;
+  const exp = botSentIds.get(id);
+  if (!exp) return false;
+  if (Date.now() >= exp) {
+    botSentIds.delete(id);
+    return false;
+  }
+  return true;
 }
 
 function extractTimestampMs(msg) {
@@ -672,10 +873,9 @@ function getTargetJid(msg, chatJid, sock, isGroup) {
 
 function trackSent(sent) {
   if (sent?.key?.id) {
-    botSentIds.add(sent.key.id);
+    botSentIds.set(sent.key.id, Date.now() + 60_000);
     cacheMessage(sent.key.id, sent.message);
-    if (botSentIds.size > 800) botSentIds.delete(botSentIds.keys().next().value);
-    setTimeout(() => botSentIds.delete(sent.key.id), 45_000);
+    if (botSentIds.size > 650) botSentIds.delete(botSentIds.keys().next().value);
   }
 }
 
@@ -694,6 +894,9 @@ async function clearTyping(sock, jid) {
 }
 
 async function sendPanel(sock, jid, quoted, text, mentions = [], opts = {}) {
+  const liveSock = sock || activeSock;
+  if (!liveSock) return null;
+
   const { human = false, readKey = null } = opts;
   const cleanMentions = [...new Set(mentions.map(normalizeId).filter(Boolean))];
   const payload = cleanMentions.length ? { text, mentions: cleanMentions } : { text };
@@ -701,22 +904,22 @@ async function sendPanel(sock, jid, quoted, text, mentions = [], opts = {}) {
   rememberPayload(text);
 
   if (human) {
-    await simulateHumanTyping(sock, jid, readKey);
+    await simulateHumanTyping(liveSock, jid, readKey);
   } else if (readKey && !readKey.fromMe) {
-    sock.readMessages([readKey]).catch(() => {});
+    liveSock.readMessages([readKey]).catch(() => {});
   }
 
   let sent = null;
   try {
-    sent = await withTimeout(sock.sendMessage(jid, payload, quoted ? { quoted } : undefined), 10_000);
+    sent = await withTimeout(liveSock.sendMessage(jid, payload, quoted ? { quoted } : undefined), 10_000);
   } catch (err) {
     try {
-      sent = await withTimeout(sock.sendMessage(jid, payload), 10_000);
+      sent = await withTimeout(liveSock.sendMessage(jid, payload), 10_000);
     } catch (err2) {
       console.error('sendPanel failed:', err2?.message || err?.message);
     }
   } finally {
-    if (human) await clearTyping(sock, jid);
+    if (human) await clearTyping(liveSock, jid);
   }
 
   trackSent(sent);
@@ -724,6 +927,9 @@ async function sendPanel(sock, jid, quoted, text, mentions = [], opts = {}) {
 }
 
 async function editPanel(sock, jid, key, text, mentions = []) {
+  const liveSock = sock || activeSock;
+  if (!liveSock) return null;
+
   const cleanMentions = [...new Set(mentions.map(normalizeId).filter(Boolean))];
   const payload = cleanMentions.length
     ? { text, edit: key, mentions: cleanMentions }
@@ -734,9 +940,9 @@ async function editPanel(sock, jid, key, text, mentions = []) {
   let sent = null;
   try {
     if (!key) throw new Error('Missing message key for edit');
-    sent = await withTimeout(sock.sendMessage(jid, payload), 10_000);
+    sent = await withTimeout(liveSock.sendMessage(jid, payload), 10_000);
   } catch {
-    sent = await sendPanel(sock, jid, null, text, cleanMentions, { human: false });
+    sent = await sendPanel(liveSock, jid, null, text, cleanMentions, { human: false });
   }
   trackSent(sent);
   return sent;
@@ -754,6 +960,7 @@ async function getGroupMeta(sock, jid, force = false) {
   if (!force && cached && Date.now() - cached.ts < 60_000) return cached.meta;
   const meta = await withTimeout(sock.groupMetadata(jid), 10_000);
   groupCache.set(jid, { meta, ts: Date.now() });
+  if (groupCache.size > 220) groupCache.delete(groupCache.keys().next().value);
   return meta;
 }
 
@@ -782,7 +989,7 @@ function syncKillPrepass(msg) {
   if (!msg?.message || !msg?.key?.remoteJid) return null;
   const jid = msg.key.remoteJid;
   if (jid === 'status@broadcast') return null;
-  if (botSentIds.has(msg.key.id)) return null;
+  if (isBotSentId(msg.key.id)) return null;
 
   const isGroup = jid.endsWith('@g.us');
   const isOwner = Boolean(msg.key.fromMe);
@@ -794,16 +1001,15 @@ function syncKillPrepass(msg) {
   const firstSpace = body.indexOf(' ');
   const cmd = (firstSpace === -1 ? body.slice(PREFIX.length) : body.slice(PREFIX.length, firstSpace)).trim().toLowerCase();
 
-  // Halt timers synchronously on tick 0 before any async work runs
-  if (cmd === 'uncs') return { cmd, cs: stopCsLoop(jid) };
-  if (cmd === 'unrs') return { cmd, rs: stopRsLoop(jid) };
-  if (cmd === 'ungcnc' && isGroup) return { cmd, gcnc: stopGcncLoop(jid) };
+  if (cmd === 'uncs') return { cmd, cs: stopCsLoop(jid, true) };
+  if (cmd === 'unrs') return { cmd, rs: stopRsLoop(jid, true) };
+  if (cmd === 'ungcnc' && isGroup) return { cmd, gcnc: stopGcncLoop(jid, true) };
   if (cmd === 'stopall') {
     return {
       cmd,
-      cs: stopCsLoop(jid),
-      rs: stopRsLoop(jid),
-      gcnc: stopGcncLoop(jid),
+      cs: stopCsLoop(jid, true),
+      rs: stopRsLoop(jid, true),
+      gcnc: stopGcncLoop(jid, true),
     };
   }
   return null;
@@ -819,9 +1025,8 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
 
     cacheMessage(msg.key.id, msg.message);
     if (!markProcessed(msg.key.id)) return;
-    if (botSentIds.has(msg.key.id)) return;
+    if (isBotSentId(msg.key.id)) return;
 
-    // For batched 'append' events, only allow fresh messages (blocks old history sync)
     if (upsertType === 'append') {
       const msgMs = extractTimestampMs(msg);
       if (!msgMs || msgMs < startTime - 5000 || Date.now() - msgMs > 25_000) return;
@@ -836,7 +1041,7 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
 
     const body = extractText(msg).trim();
     if (!body.startsWith(PREFIX)) return;
-    if (recentBotPayloads.has(body)) return;
+    if (isRecentBotPayload(body)) return;
 
     const firstSpace = body.indexOf(' ');
     const cmd = (firstSpace === -1 ? body.slice(PREFIX.length) : body.slice(PREFIX.length, firstSpace)).trim().toLowerCase();
@@ -849,7 +1054,6 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
     const roleLabel = isOwner ? 'OWNER' : 'GRANTED';
     const humanFun = isGranted;
 
-    // Claim Express Priority Lane so active loops pause immediately for this command
     activeCommandCount += 1;
     claimedPriority = true;
 
@@ -878,7 +1082,7 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
 
     // ---------- PRIORITY INSTANT STOP COMMANDS ----------
     if (cmd === 'uncs') {
-      const stopped = preKilled ? preKilled.cs : stopCsLoop(jid);
+      const stopped = preKilled ? preKilled.cs : stopCsLoop(jid, true);
       await sendPanel(sock, jid, msg, hud('LOOPS', 'CS LOOP HALTED', [
         `STATUS : ${stopped ? 'STOPPED IMMEDIATELY' : 'NO ACTIVE LOOP'}`,
       ], { icon: '🛑', sub: '0ms KILL SWITCH', strike: stopped }), [], { human: false, readKey });
@@ -886,7 +1090,7 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
     }
 
     if (cmd === 'unrs') {
-      const stopped = preKilled ? preKilled.rs : stopRsLoop(jid);
+      const stopped = preKilled ? preKilled.rs : stopRsLoop(jid, true);
       await sendPanel(sock, jid, msg, hud('LOOPS', 'RS LOOP HALTED', [
         `STATUS : ${stopped ? 'STOPPED IMMEDIATELY' : 'NO ACTIVE LOOP'}`,
       ], { icon: '🛑', sub: '0ms KILL SWITCH', strike: stopped }), [], { human: false, readKey });
@@ -898,7 +1102,7 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
         await sendPanel(sock, jid, msg, hud('GROUP', 'GROUP ONLY', ['Run ^ungcnc inside a GC.'], { icon: '🛡️' }), [], { human: false, readKey });
         return;
       }
-      const stopped = preKilled ? preKilled.gcnc : stopGcncLoop(jid);
+      const stopped = preKilled ? preKilled.gcnc : stopGcncLoop(jid, true);
       await sendPanel(sock, jid, msg, hud('LOOPS', 'GCNC HALTED', [
         `STATUS : ${stopped ? 'STOPPED IMMEDIATELY' : 'NO ACTIVE LOOP'}`,
       ], { icon: '🛑', sub: '0ms KILL SWITCH', strike: stopped }), [], { human: false, readKey });
@@ -906,9 +1110,9 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
     }
 
     if (cmd === 'stopall') {
-      const s1 = preKilled ? preKilled.cs : stopCsLoop(jid);
-      const s2 = preKilled ? preKilled.rs : stopRsLoop(jid);
-      const s3 = preKilled ? preKilled.gcnc : stopGcncLoop(jid);
+      const s1 = preKilled ? preKilled.cs : stopCsLoop(jid, true);
+      const s2 = preKilled ? preKilled.rs : stopRsLoop(jid, true);
+      const s3 = preKilled ? preKilled.gcnc : stopGcncLoop(jid, true);
       await sendPanel(sock, jid, msg, hud('LOOPS', 'ALL LOOPS HALTED', [
         `CS   : ${s1 ? 'STOPPED' : 'IDLE'}`,
         `RS   : ${s2 ? 'STOPPED' : 'IDLE'}`,
@@ -999,27 +1203,30 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
         `WS RTT : ${rtt} ms`,
         `SIGNAL : ${bar(sigPct, 8)}`,
         `TIER   : ${rating}`,
-        `ENGINE : v4.1 PRIORITY LANE`,
+        `ENGINE : v5.0 ZERO-LEAK`,
       ], { icon: '⚡', sub: `${chatType} • ${roleLabel}` });
       await editPanel(sock, jid, sent?.key, text);
 
     } else if (cmd === 'alive') {
-      const ramMb = (process.memoryUsage().rss / 1024 / 1024).toFixed(1);
+      const mem = process.memoryUsage();
+      const rssMb = (mem.rss / 1024 / 1024).toFixed(1);
+      const heapMb = (mem.heapUsed / 1024 / 1024).toFixed(1);
       const text = hud('CORE', 'SYSTEM ONLINE', [
-        `STATUS : ACTIVE (v4.1 PRIORITY)`,
-        `AUTH   : RAM + POSTGRES`,
+        `STATUS : ACTIVE (v5.0 ZERO-LEAK)`,
+        `AUTH   : SINGLE-INIT RAM + PG`,
         `GRANTS : ${grantedUsers.size} ID(s)`,
         `LOOPS  : CS(${csLoops.size}) RS(${rsLoops.size}) GC(${gcncLoops.size})`,
+        `RECON  : ${totalReconnects} auto-healed`,
+        `MEM    : ${rssMb}MB RSS / ${heapMb}MB HEAP`,
         `UPTIME : ${formatUptime(Date.now() - startTime)}`,
-        `RAM    : ${ramMb} MB`,
-      ], { icon: '👑', sub: 'RAILWAY NODE' });
+      ], { icon: '👑', sub: 'RAILWAY 24/7 NODE' });
       await sendPanel(sock, jid, msg, text, [], { human: false, readKey });
 
     } else if (cmd === 'uptime') {
       const text = hud('CORE', 'SESSION RUNTIME', [
         `UPTIME : ${formatUptime(Date.now() - startTime)}`,
-        `CUTOFF : ${formatUptime(getMsUntilCutoff())} left`,
-        `LIMIT  : 10:00 PM IST HARD STOP`,
+        `RECON  : ${totalReconnects} reconnect(s)`,
+        `MODE   : 24/7 AUTO-RESUME`,
       ], { icon: '⏱️', sub: 'CLOCK TELEMETRY' });
       await sendPanel(sock, jid, msg, text, [], { human: false, readKey });
 
@@ -1074,7 +1281,7 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
       );
       await sleep(950);
       await editPanel(
-        sock,
+        activeSock,
         jid,
         sent?.key,
         hud('BREACH', 'BYPASSING FIREWALL', [
@@ -1092,7 +1299,7 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
       ];
       const pick = results[Math.floor(Math.random() * results.length)];
       await editPanel(
-        sock,
+        activeSock,
         jid,
         sent?.key,
         hud('BREACH', 'SYSTEM COMPROMISED', [
@@ -1120,7 +1327,7 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
       const mid = Math.max(1, Math.floor(clean.length / 2));
       await sleep(750);
       await editPanel(
-        sock,
+        activeSock,
         jid,
         sent?.key,
         hud('DECODE', 'CIPHER STREAM', [`DATA : ${clean.slice(0, mid)}_`, `SYNC : ${bar(65, 8)}`], { icon: '🧬' })
@@ -1131,7 +1338,7 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
         `> *${clean}*`,
         `_█▓▒░ 👑 FORB1D SYSTEM ░▒▓█_`,
       ].join('\n');
-      await editPanel(sock, jid, sent?.key, finalCard);
+      await editPanel(activeSock, jid, sent?.key, finalCard);
 
     } else if (cmd === '8ball') {
       if (!args) {
@@ -1192,7 +1399,7 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
       if (isGroup && ctx.participant) reactKey.participant = ctx.participant;
       await sock.sendMessage(jid, { react: { text: emoji, key: reactKey } });
 
-    // ---------- OVERDRIVE LOOPS (^cs, ^rs, ^gcnc) ----------
+    // ---------- AUTO-RESUME LOOPS (^cs, ^rs, ^gcnc) ----------
     } else if (cmd === 'cs') {
       const parsed = parseTextAndDelay(args, 1000, 200);
       const textMsg = parsed.text.slice(0, 120);
@@ -1207,33 +1414,14 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
         return;
       }
 
-      let emojiDeck = shuffleArray(CS_EMOJIS);
-      let idx = 0;
-
       await sendPanel(sock, jid, msg, hud('LOOPS', 'CS ENGINE ARMED', [
         `MSG   : ${textMsg.slice(0, 26)}`,
-        `DELAY : ${(delayMs / 1000).toFixed(2)}s (AUTO-SHIELD)`,
+        `DELAY : ${(delayMs / 1000).toFixed(2)}s (AUTO-RESUME)`,
         `SIZE  : ${CS_STACK_LINES}x SPACED STACK`,
         `STOP  : ^uncs  |  ^stopall`,
       ], { icon: '🔥', sub: `BY ${roleLabel}` }), [], { human: false, readKey });
 
-      startPriorityLoop({
-        map: csLoops,
-        jid,
-        delayMs,
-        label: 'CS',
-        runTick: async (liveSock) => {
-          if (idx >= emojiDeck.length) {
-            emojiDeck = shuffleArray(CS_EMOJIS, emojiDeck[emojiDeck.length - 1]);
-            idx = 0;
-          }
-          const emoji = emojiDeck[idx++];
-          const formatted = formatBigStackedCs(textMsg, emoji, CS_STACK_LINES);
-          rememberPayload(formatted);
-          const sent = await withTimeout(liveSock.sendMessage(jid, { text: formatted }), 8000);
-          trackSent(sent);
-        },
-      });
+      launchCsLoop(jid, textMsg, delayMs, true);
 
     } else if (cmd === 'rs') {
       const parsed = parseTextAndDelay(args, 1000, 200);
@@ -1249,30 +1437,14 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
         return;
       }
 
-      const templates = buildRsTemplates(textMsg);
-      let idx = 0;
-
       await sendPanel(sock, jid, msg, hud('LOOPS', 'RS ENGINE ARMED', [
         `MSG   : ${textMsg.slice(0, 26)}`,
-        `DELAY : ${(delayMs / 1000).toFixed(2)}s (AUTO-SHIELD)`,
+        `DELAY : ${(delayMs / 1000).toFixed(2)}s (AUTO-RESUME)`,
         `STYLE : 5 FORB1D HUDs (${RS_STACK_LINES}x)`,
         `STOP  : ^unrs  |  ^stopall`,
       ], { icon: '👑', sub: `BY ${roleLabel}` }), [], { human: false, readKey });
 
-      startPriorityLoop({
-        map: rsLoops,
-        jid,
-        delayMs,
-        label: 'RS',
-        runTick: async (liveSock) => {
-          const line = templates[idx % templates.length];
-          idx += 1;
-          const formatted = formatBigRs(line, RS_STACK_LINES);
-          rememberPayload(formatted);
-          const sent = await withTimeout(liveSock.sendMessage(jid, { text: formatted }), 8000);
-          trackSent(sent);
-        },
-      });
+      launchRsLoop(jid, textMsg, delayMs, true);
 
     } else if (cmd === 'gcnc') {
       if (!isGroup) {
@@ -1293,27 +1465,14 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
         return;
       }
 
-      const templates = buildGcncTemplates(baseName);
-      let idx = 0;
-
       await sendPanel(sock, jid, msg, hud('LOOPS', 'GCNC ENGINE ARMED', [
         `BASE  : ${baseName}`,
-        `DELAY : ${(delayMs / 1000).toFixed(2)}s (AUTO-SHIELD)`,
+        `DELAY : ${(delayMs / 1000).toFixed(2)}s (AUTO-RESUME)`,
         `TEMPL : 3 FORB1D KING`,
         `STOP  : ^ungcnc  |  ^stopall`,
       ], { icon: '⚡', sub: `BY ${roleLabel}` }), [], { human: false, readKey });
 
-      startPriorityLoop({
-        map: gcncLoops,
-        jid,
-        delayMs,
-        label: 'GCNC',
-        runTick: async (liveSock) => {
-          const subject = templates[idx % templates.length];
-          idx += 1;
-          await withTimeout(liveSock.groupUpdateSubject(jid, subject), 8000);
-        },
-      });
+      launchGcncLoop(jid, baseName, delayMs, true);
 
     // ---------- GROUP OPS ----------
     } else if (cmd === 'gcinfo') {
@@ -1460,13 +1619,15 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
         `TIME  : ${secs}s`,
         `LABEL : ${label.slice(0, 26)}`,
       ], { icon: '⏱️', sub: 'ACTIVE CLOCK' }), [], { readKey });
-      setTimeout(() => {
-        if (studyCutoffActive || !activeSock) return;
+      const handle = setTimeout(() => {
+        activeUserTimers.delete(handle);
+        if (isShuttingDown || !isConnected || !activeSock) return;
         sendPanel(activeSock, jid, null, hud('TIMER', 'COUNTDOWN DONE', [
           `LABEL   : ${label.slice(0, 26)}`,
           `ELAPSED : ${secs}s`,
         ], { icon: '🔔', sub: 'TIME UP' }), [], { human: false }).catch(() => {});
       }, secs * 1000);
+      activeUserTimers.add(handle);
 
     } else if (cmd === 'del') {
       if (!ctx?.stanzaId) {
@@ -1491,25 +1652,51 @@ async function handleMessage(sock, msg, upsertType, preKilled = null) {
   }
 }
 
-// ---------------- MAIN BOT ----------------
+// ---------------- CLEAN SOCKET TEARDOWN & MAIN BOT ----------------
+function destroySocket(sock) {
+  if (!sock) return;
+  try { sock.ev.removeAllListeners(); } catch {}
+  try { sock.ws?.close?.(); } catch {}
+  if (activeSock === sock) activeSock = null;
+}
+
+function scheduleReconnect(delayMs) {
+  if (isShuttingDown || isLoggedOut) return;
+  if (reconnectTimer) clearTimeout(reconnectTimer);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    void startBot();
+  }, delayMs);
+}
+
 async function startBot() {
-  if (studyCutoffActive || isStarting) return;
+  if (isShuttingDown || isLoggedOut || isStarting) return;
   isStarting = true;
+
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
 
   try {
     await initGrantsTable();
-    const { state, saveCreds, clearAuth } = await useFastPostgresAuthState();
+    await initLoopsTable();
+    const store = await getOrInitAuthStore();
 
     let version;
     try {
-      ({ version } = await fetchLatestBaileysVersion());
+      ({ version } = await withTimeout(fetchLatestBaileysVersion(), 8000));
     } catch {
       version = [2, 3000, 1015901307];
     }
 
+    // Tear down any lingering previous socket before spawning a new one
+    destroySocket(activeSock);
+    const gen = ++socketGeneration;
+
     const sock = makeWASocket({
       version,
-      auth: state,
+      auth: store.state,
       logger,
       browser: ['Mac OS', 'Chrome', '128.0.6613.138'],
       msgRetryCounterCache,
@@ -1518,14 +1705,17 @@ async function startBot() {
       connectTimeoutMs: 60_000,
       defaultQueryTimeoutMs: 60_000,
       keepAliveIntervalMs: 25_000,
-      getMessage: async (key) => msgCache.get(key?.id) || undefined,
+      getMessage: async (key) => msgCache.get(key?.id)?.msg || undefined,
       cachedGroupMetadata: async (jid) => groupCache.get(jid)?.meta,
     });
     activeSock = sock;
 
-    sock.ev.on('creds.update', saveCreds);
+    sock.ev.on('creds.update', () => {
+      if (gen === socketGeneration) void store.saveCreds();
+    });
 
     sock.ev.on('groups.update', (updates) => {
+      if (gen !== socketGeneration) return;
       for (const u of updates) {
         if (!u?.id) continue;
         const existing = groupCache.get(u.id);
@@ -1536,13 +1726,13 @@ async function startBot() {
     });
 
     sock.ev.on('group-participants.update', ({ id }) => {
-      if (id) groupCache.delete(id);
+      if (gen === socketGeneration && id) groupCache.delete(id);
     });
 
     let pairingRequested = false;
 
     sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
-      if (studyCutoffActive) return;
+      if (gen !== socketGeneration || isShuttingDown) return;
 
       if (qr && !sock.authState.creds.registered && !pairingRequested) {
         if (!PHONE_NUMBER) {
@@ -1561,25 +1751,34 @@ async function startBot() {
       }
 
       if (connection === 'open') {
+        const wasReconnect = lastDisconnectAt > 0;
         reconnectAttempts = 0;
         isStarting = false;
-        console.log('FORB1D // SYSTEM PANEL v4.1 PRIORITY online.');
+        isConnected = true;
+        reconnectReadyAt = Date.now() + 4000;
+        if (wasReconnect) totalReconnects += 1;
+        console.log(`FORB1D // SYSTEM PANEL v5.0 ZERO-LEAK online${wasReconnect ? ` (auto-resumed #${totalReconnects})` : ''}.`);
+        void restoreSavedLoops();
       }
 
       if (connection === 'close') {
         isStarting = false;
-        if (studyCutoffActive) return;
+        isConnected = false;
+        lastDisconnectAt = Date.now();
+        destroySocket(sock);
 
         const code = lastDisconnect?.error?.output?.statusCode;
         if (code === DisconnectReason.loggedOut) {
-          stopAllLoops();
-          console.log('Logged out (401). Clearing Postgres session — redeploy to re-link.');
-          await clearAuth().catch(() => {});
+          isLoggedOut = true;
+          stopAllLoops(true);
+          console.log('Logged out (401). Cleared Postgres session & loops — redeploy to re-link.');
+          await store.clearAuth().catch(() => {});
           return;
         }
         if (code === DisconnectReason.connectionReplaced) {
-          stopAllLoops();
-          console.log('Session replaced by newer deployment (440). Standing down.');
+          isLoggedOut = true;
+          stopAllLoops(false); // Keep DB loops for the newer Railway container
+          console.log('Session replaced by newer deployment (440). Standing down cleanly.');
           return;
         }
 
@@ -1587,14 +1786,14 @@ async function startBot() {
           ? 1500
           : Math.min(30_000, 3000 * Math.pow(2, reconnectAttempts));
         reconnectAttempts = Math.min(reconnectAttempts + 1, 5);
-        console.log(`Disconnected (${code ?? 'unknown'}). Reconnecting in ${Math.round(delay / 1000)}s...`);
-        setTimeout(() => startBot().catch((e) => console.error('Reconnect error:', e.message)), delay);
+        console.log(`Disconnected (${code ?? 'unknown'}). Loops paused — reconnecting in ${Math.round(delay / 1000)}s...`);
+        scheduleReconnect(delay);
       }
     });
 
-    // Accept live 'notify' AND fresh 'append' events; kill switches execute synchronously first
     sock.ev.on('messages.upsert', ({ messages, type }) => {
-      if ((type !== 'notify' && type !== 'append') || studyCutoffActive) return;
+      if (gen !== socketGeneration || isShuttingDown) return;
+      if (type !== 'notify' && type !== 'append') return;
 
       const preKilledMap = new Map();
       for (const msg of messages) {
@@ -1608,10 +1807,10 @@ async function startBot() {
     });
   } catch (err) {
     isStarting = false;
+    isConnected = false;
+    lastDisconnectAt = Date.now();
     console.error('Startup error — retrying in 5s:', err?.message || err);
-    if (!studyCutoffActive) {
-      setTimeout(() => startBot().catch(() => {}), 5000);
-    }
+    scheduleReconnect(5000);
   }
 }
 
@@ -1625,15 +1824,22 @@ process.on('uncaughtException', (err) => {
 });
 
 async function gracefulExit(signal) {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
   console.log(`\nReceived ${signal}. Flushing auth & shutting down cleanly...`);
-  stopAllLoops();
+  clearInterval(sweeperInterval);
+  clearInterval(watchdogInterval);
+  if (reconnectTimer) clearTimeout(reconnectTimer);
+  for (const h of activeUserTimers) clearTimeout(h);
+  activeUserTimers.clear();
+  stopAllLoops(false); // Preserves wa_loops in Postgres for auto-resume after redeploy
   await flushAuthNow().catch(() => {});
-  try { activeSock?.end(new Error(signal)); } catch {}
+  destroySocket(activeSock);
   await pool.end().catch(() => {});
   process.exit(0);
 }
 
-process.on('SIGINT', () => gracefulExit('SIGINT'));
-process.on('SIGTERM', () => gracefulExit('SIGTERM'));
+process.on('SIGINT', () => void gracefulExit('SIGINT'));
+process.on('SIGTERM', () => void gracefulExit('SIGTERM'));
 
 startBot().catch((err) => console.error('Fatal startup error:', err));
